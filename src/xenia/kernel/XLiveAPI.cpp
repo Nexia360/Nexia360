@@ -1752,6 +1752,23 @@ std::vector<std::unique_ptr<SessionObjectJSON>> XLiveAPI::GetTitleSessions(
   return sessions;
 }
 
+static std::vector<HubPlayer> UniqueByXuid(std::vector<HubPlayer> players) {
+  std::vector<HubPlayer> unique;
+  unique.reserve(players.size());
+  for (auto& player : players) {
+    auto kept = std::find_if(unique.begin(), unique.end(),
+                             [&player](const HubPlayer& other) {
+                               return other.xuid == player.xuid;
+                             });
+    if (kept == unique.end()) {
+      unique.push_back(std::move(player));
+    } else if (!kept->state && player.state) {
+      *kept = std::move(player);
+    }
+  }
+  return unique;
+}
+
 std::vector<HubPlayer> XLiveAPI::GetHubPlayers(const std::string& search,
                                                uint32_t limit) {
   std::vector<HubPlayer> players;
@@ -1837,6 +1854,8 @@ std::vector<HubPlayer> XLiveAPI::GetHubPlayers(const std::string& search,
       players.push_back(player);
     }
   }
+
+  players = UniqueByXuid(std::move(players));
 
   XELOGD("GetHubPlayers found {} players.", players.size());
 
@@ -2353,6 +2372,8 @@ std::vector<HubPlayer> XLiveAPI::GetIncomingFriendRequests(uint64_t xuid) {
     }
   }
 
+  requests = UniqueByXuid(std::move(requests));
+
   RememberPlayers(requests);
 
   return requests;
@@ -2464,6 +2485,8 @@ std::vector<HubPlayer> XLiveAPI::GetBlockedPlayers(uint64_t xuid) {
     }
   }
 
+  blocked = UniqueByXuid(std::move(blocked));
+
   RememberPlayers(blocked);
 
   return blocked;
@@ -2525,6 +2548,8 @@ std::vector<HubPlayer> XLiveAPI::GetRecentPlayers(uint64_t xuid) {
       recent.push_back(player);
     }
   }
+
+  recent = UniqueByXuid(std::move(recent));
 
   RememberPlayers(recent);
 

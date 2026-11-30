@@ -65,6 +65,10 @@ std::string GameInfoDatabase::GetTitleName(const XLanguage language) const {
 
 std::vector<uint8_t> GameInfoDatabase::GetIcon() const {
   std::vector<uint8_t> data;
+  // A title with no SPA (homebrew without an XDBF resource) has no gamedata.
+  if (!is_valid_ || !spa_gamedata_) {
+    return data;
+  }
 
   const auto icon = spa_gamedata_->title_icon();
   data.insert(data.begin(), icon.begin(), icon.end());

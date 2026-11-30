@@ -21,6 +21,7 @@
 
 namespace xe {
 namespace kernel {
+struct HubPlayer;
 namespace xam {
 
 xe::cpu::Export* RegisterExport_xam(xe::cpu::Export* export_entry);
@@ -119,6 +120,11 @@ bool TakePendingHubJoin(uint32_t title_id, uint64_t* out_inviter);
 // This profile's friends as Nexia keeps them (the list the Friends dialog
 // shows), for the hub apps: (xuid, gamertag) pairs.
 std::vector<std::pair<uint64_t, std::string>> HubFriends(uint32_t user_index);
+std::vector<HubPlayer> HubFriendRequests(uint32_t user_index);
+bool RespondHubFriendRequest(uint32_t user_index, uint64_t from_xuid,
+                             uint32_t answer, const std::string& gamertag);
+bool BlockHubPlayer(uint32_t user_index, uint64_t target_xuid, bool block);
+uint32_t RemoveAllHubFriends(uint32_t user_index);
 
 // Registration functions, one per file.
 #define XE_MODULE_EXPORT_GROUP(m, n)                                  \

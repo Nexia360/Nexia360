@@ -1504,6 +1504,100 @@ bool AnswerNexiaHub(XHttpHandle* request, const std::string& verb,
     return true;
   }
 
+  if (route == "unfriendall") {
+    const uint32_t removed = RemoveAllHubFriends(0);
+    AnswerWith(request, 200, "OK", fmt::format("{{\"removed\":{}}}", removed));
+    XELOGI("XHttp: {} {} -> removed all {} friends", verb, url, removed);
+    return true;
+  }
+
+  if (route == "players" || route == "blocked" || route == "friendrequests") {
+    auto* xlive_api = kernel_state()->GetXboxLiveAPI();
+    auto* profile = kernel_state()->xam_state()->GetUserProfile(uint32_t(0));
+    std::vector<HubPlayer> players;
+    if (xlive_api && profile) {
+      if (route == "players") {
+        players = xlive_api->GetHubPlayers(params.Get("search"), 64);
+      } else if (route == "blocked") {
+        players = xlive_api->GetBlockedPlayers(profile->GetOnlineXUID());
+      } else {
+        players = HubFriendRequests(0);
+      }
+    }
+    auto* friends = kernel_state()->friends_manager();
+    std::string body = "{\"players\":[";
+    bool first = true;
+    for (const auto& player : players) {
+      const bool is_friend =
+          profile && friends && friends->IsFriend(profile->xuid(), player.xuid);
+      body += fmt::format(
+          "{}{{\"xuid\":\"{:016X}\",\"gamertag\":{},\"online\":{},"
+          "\"titleId\":\"{:08X}\",\"presence\":{},\"friend\":{}}}",
+          first ? "" : ",", player.xuid, JsonString(player.gamertag),
+          player.state ? "true" : "false", player.title_id,
+          JsonString(player.rich_presence), is_friend ? "true" : "false");
+      first = false;
+    }
+    body += "]}";
+    AnswerWith(request, 200, "OK", body);
+    XELOGI("XHttp: {} {} -> {} players", verb, url, players.size());
+    return true;
+  }
+
+  if (route == "block") {
+    const uint64_t target = params.Xuid("target");
+    const bool block = params.Get("on") != "0";
+    const bool done = target && BlockHubPlayer(0, target, block);
+    AnswerWith(request, 200, "OK",
+               done ? "{\"done\":true}" : "{\"done\":false}");
+    XELOGI("XHttp: {} {} -> {} {:016X}: {}", verb, url,
+           block ? "block" : "unblock", target, done);
+    return true;
+  }
+
+  if (route == "friendrespond") {
+    const uint64_t from = params.Xuid("from");
+    static const char* kAnswers[] = {"approve", "decline", "block", "later"};
+    uint32_t answer = 4;
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (params.Get("answer") == kAnswers[i]) {
+        answer = i;
+      }
+    }
+    const bool done =
+        from && answer < 4 &&
+        RespondHubFriendRequest(0, from, answer, params.Get("gamertag"));
+    AnswerWith(request, 200, "OK",
+               done ? "{\"done\":true}" : "{\"done\":false}");
+    XELOGI("XHttp: {} {} -> friend request from {:016X}: {} {}", verb, url,
+           from, answer < 4 ? kAnswers[answer] : "?", done);
+    return true;
+  }
+
+  if (route == "privacy" || route == "privacy/set") {
+    auto* xlive_api = kernel_state()->GetXboxLiveAPI();
+    auto* profile = kernel_state()->xam_state()->GetUserProfile(uint32_t(0));
+    if (!xlive_api || !profile) {
+      AnswerWith(request, 200, "OK", "{\"privacy\":0,\"saved\":false}");
+      return true;
+    }
+    const uint64_t online_xuid = profile->GetOnlineXUID();
+    bool saved = true;
+    if (route == "privacy/set") {
+      const uint32_t value = static_cast<uint32_t>(
+          std::strtoul(params.Get("value").c_str(), nullptr, 10));
+      saved = value <= 2 &&
+              xlive_api->SetFriendPrivacy(
+                  online_xuid, static_cast<XLiveAPI::FriendPrivacy>(value));
+    }
+    const auto privacy = xlive_api->GetFriendPrivacy(online_xuid);
+    AnswerWith(
+        request, 200, "OK",
+        fmt::format("{{\"privacy\":{},\"saved\":{}}}",
+                    static_cast<uint32_t>(privacy), saved ? "true" : "false"));
+    return true;
+  }
+
   // Join Game: whether the friend's game (title=<hex id>, update=<label>,
   // hash=<the update's content hash>) is here with the same update, and then
   // starting it. The answer goes out before the launch: the switch tears the

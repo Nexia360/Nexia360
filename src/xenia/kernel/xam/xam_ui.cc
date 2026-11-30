@@ -3002,6 +3002,102 @@ std::vector<std::pair<uint64_t, std::string>> HubFriends(uint32_t user_index) {
   return result;
 }
 
+std::vector<HubPlayer> HubFriendRequests(uint32_t user_index) {
+  std::vector<HubPlayer> result;
+  auto* profile = kernel_state()->xam_state()->GetUserProfile(user_index);
+  auto* xlive_api = kernel_state()->GetXboxLiveAPI();
+  if (!profile || !xlive_api) {
+    return result;
+  }
+  const uint64_t online_xuid = profile->GetOnlineXUID();
+  const uint64_t profile_xuid = profile->xuid();
+  auto* friends = kernel_state()->friends_manager();
+  bool added = false;
+  for (const uint64_t approver : xlive_api->DrainFriendApprovals(online_xuid)) {
+    added = friends->AddFriend(profile_xuid, approver) || added;
+  }
+  if (added) {
+    std::thread([xlive_api, profile_xuid]() {
+      xlive_api->PublishFriendList(profile_xuid);
+    }).detach();
+  }
+  result = xlive_api->GetIncomingFriendRequests(online_xuid);
+  std::erase_if(result, [xlive_api](const HubPlayer& request) {
+    return xlive_api->IsFriendRequestDeferred(request.xuid);
+  });
+  return result;
+}
+
+bool RespondHubFriendRequest(uint32_t user_index, uint64_t from_xuid,
+                             uint32_t answer, const std::string& gamertag) {
+  auto* profile = kernel_state()->xam_state()->GetUserProfile(user_index);
+  auto* xlive_api = kernel_state()->GetXboxLiveAPI();
+  if (!profile || !xlive_api || !from_xuid) {
+    return false;
+  }
+  const uint64_t online_xuid = profile->GetOnlineXUID();
+  const uint64_t profile_xuid = profile->xuid();
+  switch (answer) {
+    case 0: {
+      xlive_api->RespondToFriendRequest(online_xuid, from_xuid, true);
+      auto* friends = kernel_state()->friends_manager();
+      const bool added = friends->IsFriend(profile_xuid, from_xuid) ||
+                         friends->AddFriend(profile_xuid, from_xuid);
+      if (added) {
+        NameHubFriend(profile_xuid, from_xuid, gamertag);
+        std::thread([xlive_api, profile_xuid]() {
+          xlive_api->PublishFriendList(profile_xuid);
+        }).detach();
+      }
+      return added;
+    }
+    case 1:
+      xlive_api->RespondToFriendRequest(online_xuid, from_xuid, false);
+      return true;
+    case 2:
+      xlive_api->BlockPlayer(online_xuid, from_xuid);
+      return true;
+    case 3:
+      xlive_api->DeferFriendRequest(from_xuid);
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool BlockHubPlayer(uint32_t user_index, uint64_t target_xuid, bool block) {
+  auto* profile = kernel_state()->xam_state()->GetUserProfile(user_index);
+  auto* xlive_api = kernel_state()->GetXboxLiveAPI();
+  if (!profile || !xlive_api || !target_xuid) {
+    return false;
+  }
+  xlive_api->BlockPlayer(profile->GetOnlineXUID(), target_xuid, block);
+  if (block && kernel_state()->friends_manager()->IsFriend(profile->xuid(),
+                                                           target_xuid)) {
+    RemoveHubFriend(user_index, target_xuid);
+  }
+  return true;
+}
+
+uint32_t RemoveAllHubFriends(uint32_t user_index) {
+  auto* profile = kernel_state()->xam_state()->GetUserProfile(user_index);
+  auto* xlive_api = kernel_state()->GetXboxLiveAPI();
+  if (!profile) {
+    return 0;
+  }
+  const uint64_t profile_xuid = profile->xuid();
+  auto* friends = kernel_state()->friends_manager();
+  const uint32_t count =
+      static_cast<uint32_t>(friends->GetFriendsCount(profile_xuid));
+  friends->ClearFriends(profile_xuid);
+  if (xlive_api) {
+    std::thread([xlive_api, profile_xuid]() {
+      xlive_api->PublishFriendList(profile_xuid);
+    }).detach();
+  }
+  return count;
+}
+
 bool PollHubKeyboard(uint32_t ticket, bool* out_cancelled,
                      std::string* out_text) {
   std::lock_guard<std::mutex> lock(hub_keyboard_mutex);
