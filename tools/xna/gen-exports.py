@@ -45,6 +45,7 @@ NEXIA_EXPORTS = [
     "Nexia_XnaPrepareEffect",
     "Nexia_XnaLog",
     "Nexia_XnaStorageRoot",
+    "Nexia_XnaIsoStoreRoot",
     "Nexia_XnaDraw",
     "Nexia_XnaDrawUserPrimitives",
     "Nexia_XnaEffectApply",

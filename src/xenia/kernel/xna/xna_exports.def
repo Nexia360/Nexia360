@@ -232,6 +232,7 @@ EXPORTS
     Nexia_XnaPrepareEffect=Nexia_XnaPrepareEffect
     Nexia_XnaLog=Nexia_XnaLog
     Nexia_XnaStorageRoot=Nexia_XnaStorageRoot
+    Nexia_XnaIsoStoreRoot=Nexia_XnaIsoStoreRoot
     Nexia_XnaDraw=Nexia_XnaDraw
     Nexia_XnaDrawUserPrimitives=Nexia_XnaDrawUserPrimitives
     Nexia_XnaDrawUserIndexedPrimitives=Nexia_XnaDrawUserIndexedPrimitives

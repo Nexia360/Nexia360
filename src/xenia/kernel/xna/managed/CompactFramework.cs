@@ -846,6 +846,7 @@ internal static class CompactFramework {
   private static int RewriteModule(ModuleDefinition module,
                                    string assemblyName) {
     int rewritten = 0;
+    rewritten += RetargetIsolatedStorage(module, assemblyName);
     rewritten += PatchEffectConstructor(module, assemblyName);
     rewritten += ReportIndexElementSize(module);
     rewritten += RewriteStringBuilderAliases(module);
@@ -1042,6 +1043,32 @@ internal static class CompactFramework {
 
     XnaOs.Log($"   effects in {assemblyName} load through Nexia");
     return 1;
+  }
+
+  private static readonly Dictionary<string, Type> IsolatedStorageTypes =
+      new(StringComparer.Ordinal) {
+        { "System.IO.IsolatedStorage.IsolatedStorageFile",
+          typeof(IsolatedStorage.IsolatedStorageFile) },
+        { "System.IO.IsolatedStorage.IsolatedStorageFileStream",
+          typeof(IsolatedStorage.IsolatedStorageFileStream) },
+      };
+
+  private static int RetargetIsolatedStorage(ModuleDefinition module,
+                                             string assemblyName) {
+    int count = 0;
+    foreach (var reference in module.GetTypeReferences().ToList()) {
+      if (!IsolatedStorageTypes.TryGetValue(reference.FullName, out var host)) {
+        continue;
+      }
+      var imported = module.ImportReference(host);
+      var original = reference.FullName;
+      reference.Scope = imported.Scope;
+      reference.Namespace = imported.Namespace;
+      reference.Name = imported.Name;
+      XnaOs.Log($"   {original} in {assemblyName} now uses {imported.FullName}");
+      count++;
+    }
+    return count;
   }
 
   private static readonly Dictionary<Code, OpCode> LongBranches = new() {
@@ -1294,6 +1321,9 @@ internal static class CompactFramework {
       if (ContainsAscii(image, method)) {
         return true;
       }
+    }
+    if (ContainsAscii(image, "IsolatedStorageFile")) {
+      return true;
     }
     if (Path.GetFileNameWithoutExtension(path).StartsWith(
             ActivationVendorPrefix, StringComparison.OrdinalIgnoreCase)) {

@@ -315,6 +315,7 @@ vfs::Entry* ResolveInPackage(vfs::Device* device, const std::string_view path) {
 std::mutex mounted_mutex;
 OpenedPackage mounted_package;
 std::string mounted_root;
+std::string mounted_name;
 std::vector<uint8_t> mounted_icon;
 
 bool SameCharNoCase(char a, char b) {
@@ -570,6 +571,11 @@ std::vector<uint8_t> XnaTitleIcon() {
   return mounted_icon;
 }
 
+std::string XnaPackageFileName() {
+  std::lock_guard<std::mutex> lock(mounted_mutex);
+  return mounted_name;
+}
+
 bool LaunchXnaPackage(const std::filesystem::path& path) {
   XnaClearTitleExited();
   XnaPackageInfo info;
@@ -592,6 +598,7 @@ bool LaunchXnaPackage(const std::filesystem::path& path) {
       return false;
     }
     mounted_root = info.root_directory;
+    mounted_name = xe::path_to_utf8(path.filename());
     mounted_icon.clear();
     const auto* header = mounted_package.header();
     if (header) {

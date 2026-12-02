@@ -87,6 +87,8 @@ bool XnaListTitleDirectory(const std::string& relative, bool directories,
 
 std::vector<uint8_t> XnaTitleIcon();
 
+std::string XnaPackageFileName();
+
 }  // namespace xna
 }  // namespace kernel
 }  // namespace xe

@@ -2739,6 +2739,51 @@ extern "C" uint32_t Nexia_XnaStorageRoot(uint32_t player, char* buffer,
   return static_cast<uint32_t>(text.size());
 }
 
+extern "C" uint32_t Nexia_XnaIsoStoreRoot(char* buffer, uint32_t capacity,
+                                          uint64_t* quota) {
+  if (!buffer || capacity < 2) {
+    return 0;
+  }
+  auto* state = xe::kernel::kernel_state();
+  auto* emulator = state ? state->emulator() : nullptr;
+  const std::string package = xe::kernel::xna::XnaPackageFileName();
+  if (!emulator || package.empty()) {
+    XELOGE("[xna] isostore: no package is mounted");
+    return 0;
+  }
+
+  const std::filesystem::path root =
+      emulator->content_root() / fmt::format("{:016X}", uint64_t(0)) /
+      fmt::format("{:08X}", emulator->title_id()) /
+      fmt::format("{:08X}", uint32_t(xe::XContentType::kXNA)) /
+      xe::to_path(package);
+
+  std::error_code error;
+  std::filesystem::create_directories(root, error);
+  if (error) {
+    XELOGE("[xna] isostore: could not create {}: {}", xe::path_to_utf8(root),
+           error.message());
+    return 0;
+  }
+
+  if (quota) {
+    constexpr uint64_t kMaxQuota = 0x80000000ull;
+    const auto space = std::filesystem::space(root, error);
+    *quota = error ? kMaxQuota : std::min<uint64_t>(space.available, kMaxQuota);
+  }
+
+  std::string text = xe::path_to_utf8(root);
+  if (!text.empty() && text.back() != '\\' && text.back() != '/') {
+    text.push_back('\\');
+  }
+  if (text.size() + 1 > capacity) {
+    return 0;
+  }
+  std::memcpy(buffer, text.data(), text.size());
+  buffer[text.size()] = '\0';
+  return static_cast<uint32_t>(text.size());
+}
+
 extern "C" uint32_t xna_STORAGE_STORAGE_CloseContent(uint32_t player) {
   std::lock_guard<std::mutex> lock(async_mutex);
   auto found = open_containers.find(player);

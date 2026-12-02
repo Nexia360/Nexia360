@@ -175,6 +175,15 @@ dword_result_t XamContentGetDeviceData_entry(
 }
 DECLARE_XAM_EXPORT1(XamContentGetDeviceData, kContent, kImplemented);
 
+dword_result_t XamContentGetDefaultDevice_entry(lpdword_t device_id_ptr) {
+  if (!device_id_ptr) {
+    return X_ERROR_FUNCTION_FAILED;
+  }
+  *device_id_ptr = static_cast<uint32_t>(DummyDeviceId::HDD);
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamContentGetDefaultDevice, kContent, kImplemented);
+
 const std::map<DeviceType, std::u16string_view> XDeviceTypeMap = {
     {DeviceType::HDD, u"Hard Drive"},
     {DeviceType::MU, u"Memory Unit"},
