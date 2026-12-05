@@ -412,8 +412,14 @@ X_RESULT XSession::JoinSession(XGI_SESSION_MANAGE* data) {
 
   local_details_.ReturnedMemberCount = GetMembersCount();
 
+  // 55530816 fails the join if it is still pending on its next network tick.
+  const uint64_t session_id = session_id_;
+  const auto xbox_live_api = kernel_state()->GetXboxLiveAPI();
+
   if (!members.empty() && IsHost() && IsXboxLiveSession()) {
-    kernel_state()->GetXboxLiveAPI()->SessionJoinRemote(session_id_, members);
+    kernel_state()->QueueDispatch([xbox_live_api, session_id, members]() {
+      xbox_live_api->SessionJoinRemote(session_id, members);
+    });
   } else if (!members.empty() && !IsOfflineSession()) {
     // To improve XNetInAddrToXnAddr stability each members session id
     // must match host. This is a workaround and should be fixed properly.
@@ -423,7 +429,9 @@ X_RESULT XSession::JoinSession(XGI_SESSION_MANAGE* data) {
     const auto keys = std::views::keys(members);
     std::set<uint64_t> xuids{keys.begin(), keys.end()};
 
-    kernel_state()->GetXboxLiveAPI()->SessionPreJoin(session_id_, xuids);
+    kernel_state()->QueueDispatch([xbox_live_api, session_id, xuids]() {
+      xbox_live_api->SessionPreJoin(session_id, xuids);
+    });
   }
 
   // XamUserAddRecentPlayer -> XPresenceSubscribe
@@ -547,7 +555,12 @@ X_RESULT XSession::LeaveSession(XGI_SESSION_MANAGE* data) {
   local_details_.ReturnedMemberCount = GetMembersCount();
 
   if (!xuids.empty() && IsHost() && IsXboxLiveSession()) {
-    kernel_state()->GetXboxLiveAPI()->SessionLeaveRemote(session_id_, xuids);
+    const uint64_t session_id = session_id_;
+    const auto xbox_live_api = kernel_state()->GetXboxLiveAPI();
+
+    kernel_state()->QueueDispatch([xbox_live_api, session_id, xuids]() {
+      xbox_live_api->SessionLeaveRemote(session_id, xuids);
+    });
   }
 
   return X_ERROR_SUCCESS;
@@ -556,61 +569,92 @@ X_RESULT XSession::LeaveSession(XGI_SESSION_MANAGE* data) {
 X_RESULT XSession::ModifySession(XGI_SESSION_MODIFY* data) {
   XELOGI("Modifying session {:016X}", session_id_);
 
-  XGI_SESSION_MODIFY modify = *data;
+  const uint32_t flags = data->flags;
+  const uint32_t old_flags = local_details_.Flags;
 
-  // Mutually exclusive
-  if (data->flags & JOIN_VIA_PRESENCE_DISABLED &&
-      data->flags & JOIN_VIA_PRESENCE_FRIENDS_ONLY) {
-    return X_ERROR_INVALID_PARAMETER;
+  constexpr uint32_t modifiers_mask =
+      INVITES_DISABLED | JOIN_VIA_PRESENCE_DISABLED |
+      JOIN_IN_PROGRESS_DISABLED | JOIN_VIA_PRESENCE_FRIENDS_ONLY;
+
+  if ((flags ^ old_flags) & ~(modifiers_mask | ARBITRATION)) {
+    return X_ONLINE_E_SESSION_INVALID_FLAGS;
   }
 
-  const uint32_t modifiable = X_SESSION_CREATE_MODIFIERS_MASK | ARBITRATION;
-  uint32_t modifiers = data->flags & modifiable;
-
-  // If RegisterArbitration is already completed then arbitration flag cannot be
-  // removed.
-  bool is_arbitration_registered =
-      static_cast<uint32_t>(local_details_.eState) &
-      static_cast<uint32_t>(XSESSION_STATE::REGISTRATION);
-
-  // If session is ranked then modify cannot remove arbitration flag, otherwise
-  // standard/unranked sessions can modify this flag before RegisterArbitration.
-  if (!(modifiers & ARBITRATION) &&
-      (!local_details_.GameType || is_arbitration_registered)) {
-    modifiers |= ARBITRATION;
+  if (IsDeleted()) {
+    return X_ONLINE_E_SESSION_WRONG_STATE;
   }
 
-  local_details_.Flags &= ~modifiable;
-  local_details_.Flags |= modifiers;
+  X_RESULT result = X_ERROR_SUCCESS;
+  bool changed = false;
 
-  modify.flags = local_details_.Flags;
+  if (local_details_.GameType == X_CONTEXT_GAME_TYPE_RANKED) {
+    if (flags != old_flags) {
+      result = X_ONLINE_E_SESSION_INVALID_FLAGS;
+    }
+  } else {
+    const bool is_arbitration_registered =
+        static_cast<uint32_t>(local_details_.eState) &
+        static_cast<uint32_t>(XSESSION_STATE::REGISTRATION);
+
+    uint32_t new_flags = flags;
+    if ((old_flags & ARBITRATION) && is_arbitration_registered) {
+      new_flags |= ARBITRATION;
+    }
+
+    if (new_flags != old_flags) {
+      local_details_.Flags = new_flags;
+      changed = true;
+    }
+  }
+
+  if (XSUCCEEDED(result)) {
+    const uint32_t used_private_slots =
+        std::max<int32_t>(0, local_details_.MaxPrivateSlots -
+                                 local_details_.AvailablePrivateSlots);
+    const uint32_t used_public_slots = std::max<int32_t>(
+        0, local_details_.MaxPublicSlots - local_details_.AvailablePublicSlots);
+
+    // Flags stay modified when the slots are rejected.
+    if (data->maxPrivateSlots < used_private_slots ||
+        data->maxPublicSlots < used_public_slots) {
+      result = X_ONLINE_E_SESSION_FULL;
+    } else if (local_details_.MaxPrivateSlots != data->maxPrivateSlots ||
+               local_details_.MaxPublicSlots != data->maxPublicSlots) {
+      local_details_.MaxPrivateSlots = data->maxPrivateSlots;
+      local_details_.MaxPublicSlots = data->maxPublicSlots;
+
+      local_details_.AvailablePrivateSlots =
+          data->maxPrivateSlots - used_private_slots;
+      local_details_.AvailablePublicSlots =
+          data->maxPublicSlots - used_public_slots;
+
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return result;
+  }
 
   PrintSessionType(static_cast<SessionFlags>(local_details_.Flags.get()));
-
-  const uint32_t num_private_slots = std::max<int32_t>(
-      0, local_details_.MaxPrivateSlots - local_details_.AvailablePrivateSlots);
-
-  const uint32_t num_public_slots = std::max<int32_t>(
-      0, local_details_.MaxPublicSlots - local_details_.AvailablePublicSlots);
-
-  data->maxPrivateSlots = std::max<int32_t>(0, data->maxPrivateSlots);
-  data->maxPublicSlots = std::max<int32_t>(0, data->maxPublicSlots);
-
-  local_details_.MaxPrivateSlots = data->maxPrivateSlots;
-  local_details_.MaxPublicSlots = data->maxPublicSlots;
-
-  local_details_.AvailablePrivateSlots =
-      std::max<int32_t>(0, local_details_.MaxPrivateSlots - num_private_slots);
-  local_details_.AvailablePublicSlots =
-      std::max<int32_t>(0, local_details_.MaxPublicSlots - num_public_slots);
-
   PrintSessionDetails();
 
   if (IsHost() && IsXboxLiveSession()) {
-    kernel_state()->GetXboxLiveAPI()->SessionModify(session_id_, &modify);
+    XGI_SESSION_MODIFY modify = *data;
+    modify.flags = local_details_.Flags;
+    modify.maxPrivateSlots = local_details_.MaxPrivateSlots;
+    modify.maxPublicSlots = local_details_.MaxPublicSlots;
+
+    const uint64_t session_id = session_id_;
+    const auto xbox_live_api = kernel_state()->GetXboxLiveAPI();
+
+    kernel_state()->QueueDispatch(
+        [xbox_live_api, session_id, modify]() mutable {
+          xbox_live_api->SessionModify(session_id, &modify);
+        });
   }
 
-  return X_ERROR_SUCCESS;
+  return result;
 }
 
 X_RESULT XSession::GetSessionDetails(XGI_SESSION_DETAILS* data) {
