@@ -50,13 +50,15 @@ DECLARE_bool(gpu_3d_to_2d_texture);
 
 DECLARE_bool(force_depth_clamp);
 
-DECLARE_bool(mulsc_round_toward_zero);
+DECLARE_bool(alu_round_toward_zero);
 
 DECLARE_bool(xenos_sample_positions);
 
 DECLARE_bool(texture_point_snap);
 
 DECLARE_bool(gpu_scalar_approx_rounding);
+
+DECLARE_bool(texture_border_color_frac);
 
 #define XE_GPU_FINE_GRAINED_DRAW_SCOPES 1
 

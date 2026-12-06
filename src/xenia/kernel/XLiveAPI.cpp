@@ -3537,7 +3537,7 @@ void XLiveAPI::XSessionCreate(uint64_t sessionId, XGI_SESSION_CREATE* data) {
 
   session.SessionID(sessionId_str);
   session.XUID(xuid_str);
-  session.Title(kernel_state()->emulator()->title_name());
+  session.Title(kernel_state()->emulator()->presence_title_name());
   session.MediaID(mediaId_str);
   session.Version(kernel_state()->emulator()->title_version());
   session.Flags(data->flags);
@@ -3552,8 +3552,11 @@ void XLiveAPI::XSessionCreate(uint64_t sessionId, XGI_SESSION_CREATE* data) {
     session.XLast(xlast_source_base64.value());
   }
 
-  if (kernel_state()->hosted_title_id()) {
-    const std::vector<uint8_t> icon = xna::XnaTitleIcon();
+  {
+    const std::vector<uint8_t> icon =
+        kernel_state()->hosted_title_id()
+            ? xna::XnaTitleIcon()
+            : kernel_state()->emulator()->xna_game_icon();
     if (!icon.empty()) {
       std::vector<char> encoded(AV_BASE64_SIZE(icon.size()));
       if (av_base64_encode(encoded.data(), static_cast<int>(encoded.size()),
@@ -4374,7 +4377,8 @@ PresenceObjectJSON XLiveAPI::BuildRichPresenceRequest(
     // downloader, or whatever the user named it; nothing for no update).
     if (const uint32_t title_id = kernel_state()->title_id()) {
       profile_presence.TitleID(fmt::format("{:08X}", title_id));
-      profile_presence.TitleName(kernel_state()->emulator()->title_name());
+      profile_presence.TitleName(
+          kernel_state()->emulator()->presence_title_name());
       if (auto* updates = kernel_state()->emulator()->title_update_manager()) {
         const std::string active = updates->GetActive(title_id);
         if (!active.empty() && active != util::kNoTitleUpdateId) {

@@ -1759,6 +1759,30 @@ dword_result_t XamContentGetMetaDataInternal_entry(
   // it; otherwise the thumbnail above stands. (My Games' big tiles are drawn
   // from the title image instead - see DashboardTitleImageRedirect.)
   auto* out_metadata = reinterpret_cast<XContentMetadata*>(out);
+  const bool is_shortcut = data.file_name() == "NexiaShortcut";
+  if (!out_metadata->thumbnail_size ||
+      (is_shortcut && !out_metadata->title_thumbnail_size)) {
+    std::vector<uint8_t> thumbnail;
+    if (XSUCCEEDED(
+            content_manager->GetContentThumbnail(data.xuid, data, thumbnail)) &&
+        !thumbnail.empty() &&
+        thumbnail.size() <= sizeof(out_metadata->thumbnail)) {
+      if (!out_metadata->thumbnail_size) {
+        std::memset(out_metadata->thumbnail, 0,
+                    sizeof(out_metadata->thumbnail));
+        std::memcpy(out_metadata->thumbnail, thumbnail.data(),
+                    thumbnail.size());
+        out_metadata->thumbnail_size = uint32_t(thumbnail.size());
+      }
+      if (is_shortcut && !out_metadata->title_thumbnail_size) {
+        std::memset(out_metadata->title_thumbnail, 0,
+                    sizeof(out_metadata->title_thumbnail));
+        std::memcpy(out_metadata->title_thumbnail, thumbnail.data(),
+                    thumbnail.size());
+        out_metadata->title_thumbnail_size = uint32_t(thumbnail.size());
+      }
+    }
+  }
   const std::vector<uint8_t> box_art = BoxArtThumbnail(
       data, sizeof(out_metadata->thumbnail),
       xe::to_utf8(out_metadata->display_name(XLanguage::kEnglish)));

@@ -34,10 +34,10 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
     uint32_t address_check_temp = PushSystemTemp();
     a_.OpUShR(dxbc::Dest::R(address_check_temp),
               dxbc::Src::R(system_temp_memexport_address_),
-              dxbc::Src::LU(30, 23, 23, 23));
+              dxbc::Src::LU(30, 23, 20, 23));
     a_.OpIEq(dxbc::Dest::R(address_check_temp),
              dxbc::Src::R(address_check_temp),
-             dxbc::Src::LU(0x1, 0x96, 0x96, 0x96));
+             dxbc::Src::LU(0x1, 0x96, 0x4B0, 0x96));
     a_.OpAnd(dxbc::Dest::R(address_check_temp, 0b0011),
              dxbc::Src::R(address_check_temp),
              dxbc::Src::R(address_check_temp, 0b1110));
@@ -686,11 +686,13 @@ void DxbcShaderTranslator::ExportToMemory(uint8_t export_eM) {
     // Convert eM1...4 indices to global byte addresses.
     a_.OpIShL(eM14_address_dest, eM14_address_src, element_size_src);
     a_.OpIAdd(eM14_address_dest, base_address_src, eM14_address_src);
+    a_.OpAnd(eM14_address_dest, eM14_address_src, dxbc::Src::LU(0x1FFFFFFF));
   }
   if (export_eM & 0b1) {
     // Convert eM0 index to a global byte address if it's needed.
     a_.OpIShL(eM0_address_dest, eM0_address_src, element_size_src);
     a_.OpIAdd(eM0_address_dest, base_address_src, eM0_address_src);
+    a_.OpAnd(eM0_address_dest, eM0_address_src, dxbc::Src::LU(0x1FFFFFFF));
     // base_address_src and index_count_src are deallocated at this point (even
     // if eM0 isn't potentially written), temp.zw are now free.
     // Extract if eM0 was actually written by the invocation to temp.z.

@@ -677,6 +677,17 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
   spv::Block* block_fsi_if_after_depth_stencil_merge = nullptr;
 
   if (edram_fragment_shader_interlock_) {
+    if (!FSI_IsDepthStencilEarly()) {
+      if (msaa_samples == spv::NoResult) {
+        msaa_samples = LoadMsaaSamplesFromFlags();
+      }
+      FSI_LoadEdramOffsets(msaa_samples);
+      // Begin the critical section on the outermost control flow level so it's
+      // entered exactly once on any control flow path as required by the SPIR-V
+      // extension specification.
+      builder_->createNoResultOp(spv::OpBeginInvocationInterlockEXT);
+    }
+
     if (fsi_pixel_potentially_killed) {
       if (features_.demote_to_helper_invocation) {
         // Don't do anything related to writing to the EDRAM if the pixel was
@@ -742,15 +753,8 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
             const_uint_0_);
       }
     } else {
-      if (msaa_samples == spv::NoResult) {
-        msaa_samples = LoadMsaaSamplesFromFlags();
-      }
-      FSI_LoadEdramOffsets(msaa_samples);
-      // Begin the critical section on the outermost control flow level so it's
-      // entered exactly once on any control flow path as required by the SPIR-V
-      // extension specification.
-      builder_->createNoResultOp(spv::OpBeginInvocationInterlockEXT);
       // Do the depth / stencil test.
+
       // The sample mask might have been made narrower than the initially loaded
       // mask by various conditions that discard the whole pixel, as well as by
       // alpha to coverage.
@@ -812,17 +816,26 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
 
       // Apply the exponent bias after the alpha test and alpha to coverage
       // because they need the unbiased alpha from the shader.
+      spv::Id exp_bias_scales[2];
+      for (uint32_t i = 0; i < 2; ++i) {
+        id_vector_temp_.clear();
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(i ? kSystemConstantColorAlphaExpBias
+                                        : kSystemConstantColorExpBias));
+        id_vector_temp_.push_back(
+            builder_->makeIntConstant(int32_t(color_target_index)));
+        exp_bias_scales[i] = builder_->createLoad(
+            builder_->createAccessChain(spv::StorageClassUniform,
+                                        uniform_system_constants_,
+                                        id_vector_temp_),
+            spv::NoPrecision);
+      }
       id_vector_temp_.clear();
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(kSystemConstantColorExpBias));
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(int32_t(color_target_index)));
+      id_vector_temp_.resize(3, exp_bias_scales[0]);
+      id_vector_temp_.push_back(exp_bias_scales[1]);
       color = builder_->createNoContractionBinOp(
-          spv::OpVectorTimesScalar, type_float4_, color,
-          builder_->createLoad(builder_->createAccessChain(
-                                   spv::StorageClassUniform,
-                                   uniform_system_constants_, id_vector_temp_),
-                               spv::NoPrecision));
+          spv::OpFMul, type_float4_, color,
+          builder_->createCompositeConstruct(type_float4_, id_vector_temp_));
 
       if (edram_fragment_shader_interlock_) {
         // Write the color to the target in the EDRAM only it was written on the
@@ -2215,21 +2228,9 @@ void SpirvShaderTranslator::FSI_DepthStencilTest(
     depth_dxy[0] = const_float_0_;
     depth_dxy[1] = const_float_0_;
   } else {
-    // Load the depth in the center of the pixel and calculate the derivatives
-    // of the depth outside non-uniform control flow.
-    assert_true(input_fragment_coordinates_ != spv::NoResult);
-    id_vector_temp_.clear();
-    id_vector_temp_.push_back(builder_->makeIntConstant(2));
-    center_depth32_unbiased =
-        builder_->createLoad(builder_->createAccessChain(
-                                 spv::StorageClassInput,
-                                 input_fragment_coordinates_, id_vector_temp_),
-                             spv::NoPrecision);
-    builder_->addCapability(spv::CapabilityDerivativeControl);
-    depth_dxy[0] = builder_->createUnaryOp(spv::OpDPdxCoarse, type_float_,
-                                           center_depth32_unbiased);
-    depth_dxy[1] = builder_->createUnaryOp(spv::OpDPdyCoarse, type_float_,
-                                           center_depth32_unbiased);
+    assert_true(main_fbo_depth_unbiased_ != spv::NoResult);
+    center_depth32_unbiased = main_fbo_depth_unbiased_;
+    depth_dxy = main_fbo_depth_derivatives_;
   }
 
   // Skip everything if potentially discarded all the samples previously in the
@@ -2901,75 +2902,60 @@ void SpirvShaderTranslator::FSI_DepthStencilTest(
 
 spv::Id SpirvShaderTranslator::PackFloat16x2ExtendedRange(
     spv::Id float2_value) {
-  // The Xbox 360 float16 has no NaN, map it to 0. Also keeps the overflow
-  // detection below from misreading a NaN's exponent 31 as a finite extended
-  // value, and FClamp's NaN result is undefined.
-  float2_value = builder_->createTriOp(
-      spv::OpSelect, type_float2_,
-      builder_->createUnaryOp(spv::OpIsNan, type_bool2_, float2_value),
-      const_float2_0_, float2_value);
-  // The standard conversion covers magnitudes up to 65504. Anything larger
-  // overflows to Inf (exponent field 0x7C00). Re-encode the overflowed lanes
-  // using the extended range: halve into the standard range, convert
-  // (exponent <= 30), then bump the exponent by 1 into the exponent 31 slot
-  // the Xbox 360 treats as finite.
-  spv::Id standard = builder_->createUnaryBuiltinCall(
-      type_uint_, ext_inst_glsl_std_450_, GLSLstd450PackHalf2x16, float2_value);
-  spv::Id const_0x7C00 = builder_->makeUintConstant(0x7C00);
-  spv::Id lower_overflow =
-      builder_->createBinOp(spv::OpIEqual, type_bool_,
-                            builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
-                                                  standard, const_0x7C00),
-                            const_0x7C00);
-  spv::Id upper_overflow = builder_->createBinOp(
-      spv::OpIEqual, type_bool_,
+  auto uint2_op = [&](spv::Op op, spv::Id a, spv::Id b) {
+    return builder_->createBinOp(op, type_uint2_, a, b);
+  };
+  auto uint2_constant = [&](uint32_t value) {
+    std::vector<spv::Id> components(2, builder_->makeUintConstant(value));
+    return builder_->makeCompositeConstant(type_uint2_, components);
+  };
+  spv::Id bits =
+      builder_->createUnaryOp(spv::OpBitcast, type_uint2_, float2_value);
+  spv::Id magnitude =
+      uint2_op(spv::OpBitwiseAnd, bits, uint2_constant(0x7FFFFFFF));
+  spv::Id normal = builder_->createBinBuiltinCall(
+      type_uint2_, ext_inst_glsl_std_450_, GLSLstd450UMin,
+      uint2_op(spv::OpShiftRightLogical,
+               uint2_op(spv::OpIAdd,
+                        uint2_op(spv::OpISub, magnitude,
+                                 uint2_constant(UINT32_C(112) << 23)),
+                        uint2_constant(UINT32_C(1) << 12)),
+               uint2_constant(13)),
+      uint2_constant(0x7FFF));
+  spv::Id shift = builder_->createBinBuiltinCall(
+      type_uint2_, ext_inst_glsl_std_450_, GLSLstd450UMin,
+      uint2_op(
+          spv::OpISub, uint2_constant(126),
+          uint2_op(spv::OpShiftRightLogical, magnitude, uint2_constant(23))),
+      uint2_constant(31));
+  spv::Id denormal = uint2_op(
+      spv::OpShiftRightLogical,
+      uint2_op(spv::OpIAdd,
+               uint2_op(spv::OpBitwiseOr,
+                        uint2_op(spv::OpBitwiseAnd, magnitude,
+                                 uint2_constant(0x7FFFFF)),
+                        uint2_constant(0x800000)),
+               uint2_op(spv::OpShiftLeftLogical, uint2_constant(1),
+                        uint2_op(spv::OpISub, shift, uint2_constant(1)))),
+      shift);
+  spv::Id lanes = uint2_op(
+      spv::OpBitwiseOr,
+      uint2_op(spv::OpBitwiseAnd,
+               uint2_op(spv::OpShiftRightLogical, bits, uint2_constant(16)),
+               uint2_constant(0x8000)),
+      builder_->createTriOp(
+          spv::OpSelect, type_uint2_,
+          builder_->createBinOp(spv::OpUGreaterThanEqual, type_bool2_,
+                                magnitude, uint2_constant(0x38800000)),
+          normal, denormal));
+  return builder_->createBinOp(
+      spv::OpBitwiseOr, type_uint_,
+      builder_->createCompositeExtract(lanes, type_uint_, 0),
       builder_->createBinOp(
-          spv::OpBitwiseAnd, type_uint_,
-          builder_->createBinOp(spv::OpShiftRightLogical, type_uint_, standard,
-                                builder_->makeUintConstant(16)),
-          const_0x7C00),
-      const_0x7C00);
-  id_vector_temp_.clear();
-  id_vector_temp_.resize(2, builder_->makeFloatConstant(-131008.0f));
-  spv::Id const_neg_131008 =
-      builder_->makeCompositeConstant(type_float2_, id_vector_temp_);
-  id_vector_temp_.clear();
-  id_vector_temp_.resize(2, builder_->makeFloatConstant(131008.0f));
-  spv::Id const_131008 =
-      builder_->makeCompositeConstant(type_float2_, id_vector_temp_);
-  spv::Id clamped = builder_->createTriBuiltinCall(
-      type_float2_, ext_inst_glsl_std_450_, GLSLstd450FClamp, float2_value,
-      const_neg_131008, const_131008);
-  id_vector_temp_.clear();
-  id_vector_temp_.resize(2, builder_->makeFloatConstant(0.5f));
-  spv::Id halved = builder_->createBinOp(
-      spv::OpFMul, type_float2_, clamped,
-      builder_->makeCompositeConstant(type_float2_, id_vector_temp_));
-  spv::Id halved_packed = builder_->createUnaryBuiltinCall(
-      type_uint_, ext_inst_glsl_std_450_, GLSLstd450PackHalf2x16, halved);
-  // halved_packed has exponent <= 30 in both lanes, so adding 0x0400 per lane
-  // bumps the exponent without ever carrying across lanes.
-  spv::Id extended =
-      builder_->createBinOp(spv::OpIAdd, type_uint_, halved_packed,
-                            builder_->makeUintConstant(0x04000400));
-  spv::Id const_0xFFFF = builder_->makeUintConstant(0xFFFF);
-  spv::Id const_0xFFFF0000 = builder_->makeUintConstant(0xFFFF0000);
-  spv::Id result_lower =
-      builder_->createTriOp(spv::OpSelect, type_uint_, lower_overflow,
-                            builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
-                                                  extended, const_0xFFFF),
-                            builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
-                                                  standard, const_0xFFFF));
-  spv::Id result_upper =
-      builder_->createTriOp(spv::OpSelect, type_uint_, upper_overflow,
-                            builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
-                                                  extended, const_0xFFFF0000),
-                            builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
-                                                  standard, const_0xFFFF0000));
-  return builder_->createBinOp(spv::OpBitwiseOr, type_uint_, result_lower,
-                               result_upper);
+          spv::OpShiftLeftLogical, type_uint_,
+          builder_->createCompositeExtract(lanes, type_uint_, 1),
+          builder_->makeUintConstant(16)));
 }
-
 spv::Id SpirvShaderTranslator::UnpackFloat16x2ExtendedRange(
     spv::Id packed_uint) {
   // Inverse of PackFloat16x2ExtendedRange. Exponent 31 lanes are large finite
@@ -3317,7 +3303,6 @@ std::array<spv::Id, 2> SpirvShaderTranslator::FSI_ClampAndPackColor(
   std::array<spv::Id, 2> packed_16_float;
   {
     builder_->setBuildPoint(&block_format_16_float);
-    // NaN is flushed to 0 inside PackFloat16x2ExtendedRange.
     for (uint32_t i = 0; i < 2; ++i) {
       uint_vector_temp_.clear();
       uint_vector_temp_.push_back(2 * i);
@@ -4254,6 +4239,42 @@ void SpirvShaderTranslator::FSI_AlphaToMaskSample(
   }
 }
 
+spv::Id SpirvShaderTranslator::FSI_AlphaToMaskThresholdOffset(
+    spv::Id alpha_to_mask_constant) {
+  spv::Id frag_coord =
+      builder_->createLoad(input_fragment_coordinates_, spv::NoPrecision);
+  const uint32_t resolution_scale[2] = {GetCurrentDrawResolutionScaleX(),
+                                        GetCurrentDrawResolutionScaleY()};
+  spv::Id const_uint_1 = builder_->makeUintConstant(1);
+  spv::Id quad_bits[2];
+  for (uint32_t i = 0; i < 2; ++i) {
+    spv::Id pixel = builder_->createUnaryOp(
+        spv::OpConvertFToU, type_uint_,
+        builder_->createCompositeExtract(frag_coord, type_float_, i));
+    if (resolution_scale[i] > 1) {
+      spv::Id const_scale = builder_->makeUintConstant(resolution_scale[i]);
+      pixel =
+          builder_->createBinOp(spv::OpUDiv, type_uint_, pixel, const_scale);
+    }
+    quad_bits[i] = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, pixel,
+                                         const_uint_1);
+  }
+  spv::Id y_bit_shifted = builder_->createBinOp(
+      spv::OpShiftLeftLogical, type_uint_, quad_bits[1], const_uint_1);
+  spv::Id offset_index = builder_->createBinOp(spv::OpBitwiseOr, type_uint_,
+                                               quad_bits[0], y_bit_shifted);
+  spv::Id bit_position = builder_->createBinOp(
+      spv::OpShiftLeftLogical, type_uint_, offset_index, const_uint_1);
+  spv::Id offset_shifted =
+      builder_->createBinOp(spv::OpShiftRightLogical, type_uint_,
+                            alpha_to_mask_constant, bit_position);
+  spv::Id threshold_offset_uint =
+      builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, offset_shifted,
+                            builder_->makeUintConstant(0b11));
+  return builder_->createUnaryOp(spv::OpConvertUToF, type_float_,
+                                 threshold_offset_uint);
+}
+
 void SpirvShaderTranslator::FSI_AlphaToMask() {
   // Based on D3D12's CompletePixelShader_AlphaToMask.
 
@@ -4310,43 +4331,8 @@ void SpirvShaderTranslator::FSI_AlphaToMask() {
     // coverage and deferred depth bits for samples that fail the alpha test.
     // This matches the D3D12 ROV implementation.
 
-    // Extract dithering threshold offset from fragment position
-    spv::Id frag_coord =
-        builder_->createLoad(input_fragment_coordinates_, spv::NoPrecision);
-
-    spv::Id frag_x_float =
-        builder_->createCompositeExtract(frag_coord, type_float_, 0);
-    spv::Id frag_y_float =
-        builder_->createCompositeExtract(frag_coord, type_float_, 1);
-
-    spv::Id frag_x =
-        builder_->createUnaryOp(spv::OpConvertFToU, type_uint_, frag_x_float);
-    spv::Id frag_y =
-        builder_->createUnaryOp(spv::OpConvertFToU, type_uint_, frag_y_float);
-
-    // Calculate dithering offset: (Y & 1) | ((X & 1) << 1)
-    spv::Id y_bit = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, frag_y,
-                                          builder_->makeUintConstant(1));
-    spv::Id x_bit = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, frag_x,
-                                          builder_->makeUintConstant(1));
-    spv::Id x_bit_shifted =
-        builder_->createBinOp(spv::OpShiftLeftLogical, type_uint_, x_bit,
-                              builder_->makeUintConstant(1));
-    spv::Id offset_index = builder_->createBinOp(spv::OpBitwiseOr, type_uint_,
-                                                 y_bit, x_bit_shifted);
-
-    // Extract 2-bit offset from alpha_to_mask constant
-    spv::Id bit_position =
-        builder_->createBinOp(spv::OpShiftLeftLogical, type_uint_, offset_index,
-                              builder_->makeUintConstant(1));
-    spv::Id offset_shifted =
-        builder_->createBinOp(spv::OpShiftRightLogical, type_uint_,
-                              alpha_to_mask_constant, bit_position);
-    spv::Id threshold_offset_uint =
-        builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, offset_shifted,
-                              builder_->makeUintConstant(0b11));
-    spv::Id threshold_offset = builder_->createUnaryOp(
-        spv::OpConvertUToF, type_float_, threshold_offset_uint);
+    spv::Id threshold_offset =
+        FSI_AlphaToMaskThresholdOffset(alpha_to_mask_constant);
 
     // Load alpha from RT0.w (oC0.w) once for all samples (optimization)
     assert_true(output_or_var_fragment_data_[0] != spv::NoResult);
@@ -4382,12 +4368,12 @@ void SpirvShaderTranslator::FSI_AlphaToMask() {
     // 4x MSAA path
     builder_->setBuildPoint(&block_msaa_4x);
     spv::Id coverage_4x = main_fsi_sample_mask_;
-    FSI_AlphaToMaskSample(false, 0, 0.75f, threshold_offset, 1.0f / 16.0f,
+    FSI_AlphaToMaskSample(false, 0, 0.25f, threshold_offset, 1.0f / 16.0f,
                           alpha, coverage_4x);
-    FSI_AlphaToMaskSample(false, 1, 0.25f, threshold_offset, 1.0f / 16.0f,
-                          alpha, coverage_4x);
-    FSI_AlphaToMaskSample(false, 2, 0.5f, threshold_offset, 1.0f / 16.0f, alpha,
+    FSI_AlphaToMaskSample(false, 1, 0.5f, threshold_offset, 1.0f / 16.0f, alpha,
                           coverage_4x);
+    FSI_AlphaToMaskSample(false, 2, 0.75f, threshold_offset, 1.0f / 16.0f,
+                          alpha, coverage_4x);
     FSI_AlphaToMaskSample(false, 3, 1.0f, threshold_offset, 1.0f / 16.0f, alpha,
                           coverage_4x);
     builder_->createBranch(&block_msaa_merge);
@@ -4493,54 +4479,8 @@ void SpirvShaderTranslator::FSI_AlphaToMask() {
 
   builder_->setBuildPoint(&block_alpha_to_mask_enabled);
 
-  // Extract dithering threshold offset from fragment position.
-  // offset_index = (Y & 1) | ((X & 1) << 1)
-  // offset = (alpha_to_mask >> (offset_index * 2)) & 0b11
-  spv::Id frag_coord =
-      builder_->createLoad(input_fragment_coordinates_, spv::NoPrecision);
-
-  // Extract X and Y as floats first, then convert to uint
-  spv::Id frag_x_float =
-      builder_->createCompositeExtract(frag_coord, type_float_, 0);
-  spv::Id frag_y_float =
-      builder_->createCompositeExtract(frag_coord, type_float_, 1);
-
-  spv::Id frag_x =
-      builder_->createUnaryOp(spv::OpConvertFToU, type_uint_, frag_x_float);
-  spv::Id frag_y =
-      builder_->createUnaryOp(spv::OpConvertFToU, type_uint_, frag_y_float);
-
-  // Y & 1
-  spv::Id y_bit = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, frag_y,
-                                        builder_->makeUintConstant(1));
-
-  // (X & 1) << 1
-  spv::Id x_bit = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, frag_x,
-                                        builder_->makeUintConstant(1));
-  spv::Id x_bit_shifted =
-      builder_->createBinOp(spv::OpShiftLeftLogical, type_uint_, x_bit,
-                            builder_->makeUintConstant(1));
-
-  // offset_index = y_bit | x_bit_shifted
-  spv::Id offset_index =
-      builder_->createBinOp(spv::OpBitwiseOr, type_uint_, y_bit, x_bit_shifted);
-
-  // bit_position = offset_index * 2
-  spv::Id bit_position =
-      builder_->createBinOp(spv::OpShiftLeftLogical, type_uint_, offset_index,
-                            builder_->makeUintConstant(1));
-
-  // Extract 2-bit offset: (alpha_to_mask >> bit_position) & 0b11
-  spv::Id offset_shifted =
-      builder_->createBinOp(spv::OpShiftRightLogical, type_uint_,
-                            alpha_to_mask_constant, bit_position);
-  spv::Id threshold_offset_uint =
-      builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, offset_shifted,
-                            builder_->makeUintConstant(0b11));
-
-  // Convert offset to float (0.0, 1.0, 2.0, 3.0)
-  spv::Id threshold_offset = builder_->createUnaryOp(
-      spv::OpConvertUToF, type_float_, threshold_offset_uint);
+  spv::Id threshold_offset =
+      FSI_AlphaToMaskThresholdOffset(alpha_to_mask_constant);
 
   // Load alpha from RT0.w (oC0.w) once for all samples (optimization)
   id_vector_temp_.clear();
@@ -4588,11 +4528,11 @@ void SpirvShaderTranslator::FSI_AlphaToMask() {
   // 4x MSAA
   builder_->setBuildPoint(&block_4x_msaa);
   spv::Id coverage_4x = spv::NoResult;
-  FSI_AlphaToMaskSample(true, 0, 0.75f, threshold_offset, 1.0f / 16.0f, alpha,
+  FSI_AlphaToMaskSample(true, 0, 0.25f, threshold_offset, 1.0f / 16.0f, alpha,
                         coverage_4x);
-  FSI_AlphaToMaskSample(false, 1, 0.25f, threshold_offset, 1.0f / 16.0f, alpha,
+  FSI_AlphaToMaskSample(false, 1, 0.5f, threshold_offset, 1.0f / 16.0f, alpha,
                         coverage_4x);
-  FSI_AlphaToMaskSample(false, 2, 0.5f, threshold_offset, 1.0f / 16.0f, alpha,
+  FSI_AlphaToMaskSample(false, 2, 0.75f, threshold_offset, 1.0f / 16.0f, alpha,
                         coverage_4x);
   FSI_AlphaToMaskSample(false, 3, 1.0f, threshold_offset, 1.0f / 16.0f, alpha,
                         coverage_4x);

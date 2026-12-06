@@ -434,6 +434,26 @@ constexpr float UNorm24To32(uint32_t n24) {
   return float(n24 + (n24 >> 23)) * (1.0f / float(1 << 24));
 }
 
+struct ScalarEstimate {
+  uint32_t square_input_shift;
+  uint32_t square_shift;
+  uint32_t square_coarse_shift;
+  uint32_t block_shift;
+  uint32_t cubic_shift;
+  bool cubic_rounds_up;
+  uint32_t coefficients[32][4];
+};
+extern const ScalarEstimate kRcpEstimate;
+extern const ScalarEstimate kRsqEstimate;
+extern const ScalarEstimate kSqrtEstimate;
+extern const ScalarEstimate kExpEstimate;
+extern const ScalarEstimate kLogEstimate;
+float Rcp(float value);
+float Rsq(float value);
+float Sqrt(float value);
+float Exp(float value);
+float Log(float value);
+
 // Scale for conversion of slope scales from PA_SU_POLY_OFFSET_FRONT/BACK_SCALE
 // units to those used when the slope is computed from the difference between
 // adjacent pixels, for conversion from the guest to common host APIs or to
@@ -1077,6 +1097,8 @@ typedef enum {
   XE_GPU_TEXTURE_SWIZZLE_RRRR = XE_GPU_MAKE_TEXTURE_SWIZZLE(R, R, R, R),
   XE_GPU_TEXTURE_SWIZZLE_RGGG = XE_GPU_MAKE_TEXTURE_SWIZZLE(R, G, G, G),
   XE_GPU_TEXTURE_SWIZZLE_RGBB = XE_GPU_MAKE_TEXTURE_SWIZZLE(R, G, B, B),
+  XE_GPU_TEXTURE_SWIZZLE_RGRG = XE_GPU_MAKE_TEXTURE_SWIZZLE(R, G, R, G),
+  XE_GPU_TEXTURE_SWIZZLE_RGBR = XE_GPU_MAKE_TEXTURE_SWIZZLE(R, G, B, R),
   XE_GPU_TEXTURE_SWIZZLE_RGBA = XE_GPU_MAKE_TEXTURE_SWIZZLE(R, G, B, A),
   XE_GPU_TEXTURE_SWIZZLE_0000 = XE_GPU_MAKE_TEXTURE_SWIZZLE(0, 0, 0, 0),
 } XE_GPU_TEXTURE_SWIZZLE;

@@ -528,6 +528,8 @@ X_STATUS Emulator::TerminateTitle(bool clear_handles) {
   RecordTitleExit();
   title_id_ = std::nullopt;
   title_name_ = "";
+  xna_game_name_.clear();
+  xna_game_icon_.clear();
   title_version_ = "";
   media_id_ = "";
   on_terminate();
@@ -660,6 +662,7 @@ void Emulator::RecordTitleLaunch(const std::filesystem::path& launched_path) {
     }
     if (!package_name.empty()) {
       title.title_name = package_name;
+      xna_game_name_ = package_name;
     }
   }
 
@@ -698,6 +701,7 @@ void Emulator::RecordTitleLaunch(const std::filesystem::path& launched_path) {
                                             xna_info.display_name,
                                             xe::path_to_utf8(path.filename())});
     }
+    xna_game_icon_ = icon;
   }
   if (icon.empty() && game_info_database_) {
     icon = game_info_database_->GetIcon();
@@ -2674,6 +2678,8 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   // Reset state.
   title_id_ = std::nullopt;
   title_name_ = "";
+  xna_game_name_.clear();
+  xna_game_icon_.clear();
   title_version_ = "";
   media_id_ = "";
   display_window_->SetIcon(nullptr, 0);
@@ -2737,7 +2743,7 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
       kernel_state_->xam_state()->user_tracker()->AddDefaultContexts();
 
       RecordTitleLaunch(path);
-      on_launch(title_id_.value(), title_name_);
+      on_launch(title_id_.value(), presence_title_name());
 
       kernel_state()->GetXboxLiveAPI()->Init();
       kernel_state()->xam_state()->StartPeriodicMaintenance();
@@ -2984,7 +2990,7 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   }
   main_thread_ = main_thread;
   RecordTitleLaunch(path);
-  on_launch(title_id_.value(), title_name_);
+  on_launch(title_id_.value(), presence_title_name());
 
   // Plugins must be loaded after calling LaunchModule() and
   // FinishLoadingUserModule() which will apply TUs and patching to the main

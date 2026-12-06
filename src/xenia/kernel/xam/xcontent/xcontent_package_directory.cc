@@ -208,15 +208,8 @@ X_RESULT ContentPackageDirectory::WriteContentHeaderFile() const {
 }
 
 size_t ContentPackageDirectory::GetPackageSize() const {
-  size_t total = 0;
-  for (auto& entry : std::filesystem::recursive_directory_iterator(
-           GetPackageHostPath(),
-           std::filesystem::directory_options::skip_permission_denied)) {
-    if (entry.is_regular_file()) {
-      total += entry.file_size();
-    }
-  }
-  return total;
+  return static_cast<size_t>(
+      ContentManager::PackageSizeOnDisk(GetPackageHostPath()));
 }
 
 void ContentPackageDirectory::FillHeader(const XCONTENT_DATA_AGGREGATE& data) {

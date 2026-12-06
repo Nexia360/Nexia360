@@ -2246,6 +2246,9 @@ constexpr DxbcShaderTranslator::SystemConstantRdef
 
         {"xe_param_gen_window_offset", ShaderRdefTypeIndex::kFloat2,
          sizeof(float) * 2, sizeof(uint32_t) * 2},
+
+        {"xe_color_alpha_exp_bias", ShaderRdefTypeIndex::kFloat4,
+         sizeof(float) * 4},
 };
 
 void DxbcShaderTranslator::WriteResourceDefinition() {

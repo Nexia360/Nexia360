@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <unordered_set>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/glslang/SPIRV/GLSL.std.450.h"
@@ -67,6 +68,8 @@ SpirvShaderTranslator::Features::Features(
           vulkan_device->properties().shaderDenormFlushToZeroFloat32),
       rounding_mode_rte_float32(
           vulkan_device->properties().shaderRoundingModeRTEFloat32),
+      rounding_mode_rtz_float32(
+          vulkan_device->properties().shaderRoundingModeRTZFloat32),
       fragment_shader_sample_interlock(
           vulkan_device->properties().fragmentShaderSampleInterlock),
       demote_to_helper_invocation(
@@ -147,6 +150,7 @@ void SpirvShaderTranslator::Reset() {
   texture_bindings_.clear();
 
   main_interface_.clear();
+  var_main_estimate_coefficients_.fill(spv::NoResult);
   var_main_registers_ = spv::NoResult;
   var_main_memexport_address_ = spv::NoResult;
   for (size_t memexport_eM_index = 0;
@@ -190,7 +194,7 @@ void SpirvShaderTranslator::StartTranslation() {
   if (features_.spirv_version < spv::Spv_1_4) {
     if (features_.signed_zero_inf_nan_preserve_float32 ||
         features_.denorm_flush_to_zero_float32 ||
-        features_.rounding_mode_rte_float32) {
+        features_.rounding_mode_rte_float32 || RoundsTowardZeroInHardware()) {
       builder_->addExtension("SPV_KHR_float_controls");
     }
   }
@@ -344,6 +348,10 @@ void SpirvShaderTranslator::StartTranslation() {
        type_uint4_array_8},
       {"param_gen_window_offset",
        offsetof(SystemConstants, param_gen_window_offset), type_float2_},
+      {"vertex_index_min_max", offsetof(SystemConstants, vertex_index_min_max),
+       type_uint2_},
+      {"color_alpha_exp_bias", offsetof(SystemConstants, color_alpha_exp_bias),
+       type_float4_},
   };
   id_vector_temp_.clear();
   id_vector_temp_.reserve(xe::countof(system_constants));
@@ -706,6 +714,26 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
     function_main_->addBlock(main_loop_continue_);
     builder_->setBuildPoint(main_loop_continue_);
     if (has_main_switch) {
+      std::unordered_set<spv::Id> reachable_blocks;
+      spv::inReadableOrder(
+          function_main_->getEntryBlock(),
+          [&reachable_blocks](spv::Block* block, spv::ReachReason reason,
+                              spv::Block* header) {
+            if (reason == spv::ReachViaControlFlow) {
+              reachable_blocks.insert(block->getId());
+            }
+          });
+      size_t reachable_operand_count = 0;
+      for (size_t i = 0; i + 1 < main_switch_next_pc_phi_operands_.size();
+           i += 2) {
+        if (reachable_blocks.count(main_switch_next_pc_phi_operands_[i + 1])) {
+          main_switch_next_pc_phi_operands_[reachable_operand_count++] =
+              main_switch_next_pc_phi_operands_[i];
+          main_switch_next_pc_phi_operands_[reachable_operand_count++] =
+              main_switch_next_pc_phi_operands_[i + 1];
+        }
+      }
+      main_switch_next_pc_phi_operands_.resize(reachable_operand_count);
       // OpPhi, if added, must be the first in the block.
       // If labels were added, but not jumps (for example, due to the call
       // instruction not being implemented as of October 18, 2020), send an
@@ -849,8 +877,12 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
     builder_->addExecutionMode(function_main_,
                                spv::ExecutionModeSignedZeroInfNanPreserve, 32);
   }
-  if (features_.rounding_mode_rte_float32 &&
-      !cvars::spirv_disable_rounding_mode_rte) {
+  if (RoundsTowardZeroInHardware()) {
+    builder_->addCapability(spv::CapabilityRoundingModeRTZ);
+    builder_->addExecutionMode(function_main_,
+                               spv::ExecutionModeRoundingModeRTZ, 32);
+  } else if (features_.rounding_mode_rte_float32 &&
+             !cvars::spirv_disable_rounding_mode_rte) {
     builder_->addCapability(spv::CapabilityRoundingModeRTE);
     builder_->addExecutionMode(function_main_,
                                spv::ExecutionModeRoundingModeRTE, 32);
@@ -942,7 +974,11 @@ void SpirvShaderTranslator::ProcessLabel(uint32_t cf_index) {
   new_case->addPredecessor(main_switch_header_);
   // The previous block may have already been terminated if was exece.
   if (!builder_->getBuildPoint()->isTerminated()) {
-    builder_->createBranch(new_case);
+    main_switch_next_pc_phi_operands_.push_back(
+        builder_->makeIntConstant(int(cf_index)));
+    main_switch_next_pc_phi_operands_.push_back(
+        builder_->getBuildPoint()->getId());
+    builder_->createBranch(main_loop_continue_);
   }
   function.addBlock(new_case);
   builder_->setBuildPoint(new_case);
@@ -1488,6 +1524,29 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
   main_interface_.push_back(output_per_vertex_);
 }
 
+spv::Id SpirvShaderTranslator::ClampVertexIndex(spv::Id vertex_index) {
+  id_vector_temp_.clear();
+  id_vector_temp_.push_back(
+      builder_->makeIntConstant(kSystemConstantVertexIndexMinMax));
+  spv::Id vertex_index_min_max = builder_->createLoad(
+      builder_->createAccessChain(spv::StorageClassUniform,
+                                  uniform_system_constants_, id_vector_temp_),
+      spv::NoPrecision);
+  spv::Id clamped_vertex_index = builder_->createBinBuiltinCall(
+      type_uint_, ext_inst_glsl_std_450_, GLSLstd450UMin,
+      builder_->createBinBuiltinCall(
+          type_uint_, ext_inst_glsl_std_450_, GLSLstd450UMax,
+          builder_->createBinOp(
+              spv::OpBitwiseAnd, type_uint_,
+              builder_->createUnaryOp(spv::OpBitcast, type_uint_, vertex_index),
+              builder_->makeUintConstant(xenos::kVertexIndexMask)),
+          builder_->createCompositeExtract(vertex_index_min_max, type_uint_,
+                                           0)),
+      builder_->createCompositeExtract(vertex_index_min_max, type_uint_, 1));
+  return builder_->createUnaryOp(spv::OpBitcast, type_int_,
+                                 clamped_vertex_index);
+}
+
 void SpirvShaderTranslator::StartVertexOrTessEvalShaderInMain() {
   Modification shader_modification = GetSpirvShaderModification();
 
@@ -1927,12 +1986,12 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderInMain() {
       id_vector_temp_.clear();
       id_vector_temp_.push_back(
           builder_->makeIntConstant(kSystemConstantVertexBaseIndex));
-      vertex_index = builder_->createBinOp(
+      vertex_index = ClampVertexIndex(builder_->createBinOp(
           spv::OpIAdd, type_int_, vertex_index,
           builder_->createLoad(builder_->createAccessChain(
                                    spv::StorageClassUniform,
                                    uniform_system_constants_, id_vector_temp_),
-                               spv::NoPrecision));
+                               spv::NoPrecision)));
       // Write the index to r0.x as float.
       id_vector_temp_.clear();
       id_vector_temp_.push_back(const_int_0_);
@@ -2634,7 +2693,8 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
         "xe_var_fragment_depth", const_float_0_);
   }
 
-  if (DSV_IsApplyingPolygonOffset()) {
+  if (DSV_IsApplyingPolygonOffset() ||
+      (edram_fragment_shader_interlock_ && !current_shader().writes_depth())) {
     // The decal path needs the original triangle depth slope, not the slope of
     // whichever lanes survive guest control flow or kill.
     assert_true(input_fragment_coordinates_ != spv::NoResult);
@@ -2766,26 +2826,35 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
         builder_->createAccessChain(spv::StorageClassUniform,
                                     uniform_system_constants_, id_vector_temp_),
         spv::NoPrecision);
-    // X - pixel X .0 in the magnitude, is back-facing in the sign bit.
     assert_true(input_fragment_coordinates_ != spv::NoResult);
-    id_vector_temp_.clear();
-    id_vector_temp_.push_back(const_int_0_);
-    spv::Id param_gen_x = builder_->createUnaryBuiltinCall(
-        type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs,
-        builder_->createUnaryBuiltinCall(
-            type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor,
-            builder_->createLoad(
-                builder_->createAccessChain(spv::StorageClassInput,
-                                            input_fragment_coordinates_,
-                                            id_vector_temp_),
-                spv::NoPrecision)));
-    // Apply resolution scale inversion after truncating.
-    if (GetCurrentDrawResolutionScaleX() > 1) {
-      param_gen_x = builder_->createBinOp(
-          spv::OpFMul, type_float_, param_gen_x,
-          builder_->makeFloatConstant(1.0f /
-                                      float(GetCurrentDrawResolutionScaleX())));
-    }
+    bool param_gen_guest_pixel = IsMemoryExportUsed();
+    auto param_gen_position = [&](int component, uint32_t scale) {
+      id_vector_temp_.clear();
+      id_vector_temp_.push_back(builder_->makeIntConstant(component));
+      spv::Id position = builder_->createLoad(
+          builder_->createAccessChain(spv::StorageClassInput,
+                                      input_fragment_coordinates_,
+                                      id_vector_temp_),
+          spv::NoPrecision);
+      if (scale > 1 && param_gen_guest_pixel) {
+        position =
+            builder_->createBinOp(spv::OpFDiv, type_float_, position,
+                                  builder_->makeFloatConstant(float(scale)));
+      }
+      position = builder_->createUnaryBuiltinCall(
+          type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs,
+          builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                           GLSLstd450Floor, position));
+      if (scale > 1 && !param_gen_guest_pixel) {
+        position = builder_->createBinOp(
+            spv::OpFMul, type_float_, position,
+            builder_->makeFloatConstant(1.0f / float(scale)));
+      }
+      return position;
+    };
+    // X - pixel X .0 in the magnitude, is back-facing in the sign bit.
+    spv::Id param_gen_x =
+        param_gen_position(0, GetCurrentDrawResolutionScaleX());
     param_gen_x =
         builder_->createBinOp(spv::OpFAdd, type_float_, param_gen_x,
                               builder_->createCompositeExtract(
@@ -2814,24 +2883,8 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
                   const_sign_bit)));
     }
     // Y - pixel Y .0 in the magnitude, is point in the sign bit.
-    id_vector_temp_.clear();
-    id_vector_temp_.push_back(builder_->makeIntConstant(1));
-    spv::Id param_gen_y = builder_->createUnaryBuiltinCall(
-        type_float_, ext_inst_glsl_std_450_, GLSLstd450FAbs,
-        builder_->createUnaryBuiltinCall(
-            type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor,
-            builder_->createLoad(
-                builder_->createAccessChain(spv::StorageClassInput,
-                                            input_fragment_coordinates_,
-                                            id_vector_temp_),
-                spv::NoPrecision)));
-    // Apply resolution scale inversion after truncating.
-    if (GetCurrentDrawResolutionScaleY() > 1) {
-      param_gen_y = builder_->createBinOp(
-          spv::OpFMul, type_float_, param_gen_y,
-          builder_->makeFloatConstant(1.0f /
-                                      float(GetCurrentDrawResolutionScaleY())));
-    }
+    spv::Id param_gen_y =
+        param_gen_position(1, GetCurrentDrawResolutionScaleY());
     param_gen_y =
         builder_->createBinOp(spv::OpFAdd, type_float_, param_gen_y,
                               builder_->createCompositeExtract(
@@ -3082,6 +3135,13 @@ spv::Id SpirvShaderTranslator::GetStorageAddressingIndex(
     index =
         builder_->createBinOp(spv::OpIAdd, type_int_, index,
                               builder_->makeIntConstant(int(storage_index)));
+  }
+  uint32_t index_count =
+      is_float_constant ? constant_register_map.float_count : register_count();
+  if (index_count) {
+    index = builder_->createTriBuiltinCall(
+        type_int_, ext_inst_glsl_std_450_, GLSLstd450SClamp, index,
+        const_int_0_, builder_->makeIntConstant(int(index_count - 1)));
   }
   return index;
 }

@@ -1358,6 +1358,20 @@ dword_result_t XamReadTile_entry(dword_t tile_type, dword_t title_id,
       tile = from_disk;
     }
 
+    if (tile.empty() && type == XTileType::kGameIcon) {
+      Emulator* emulator = kernel_state()->emulator();
+      PlayedDB* played = emulator ? emulator->played_db() : nullptr;
+      if (played && played->is_open()) {
+        for (const PlayedTitle& title : played->GetRecent(0)) {
+          if (title.title_id == title_id && !title.icon.empty()) {
+            from_disk = title.icon;
+            tile = from_disk;
+            break;
+          }
+        }
+      }
+    }
+
     auto result = X_ERROR_SUCCESS;
 
     *buffer_size_ptr = static_cast<uint32_t>(tile.size());

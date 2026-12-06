@@ -1723,7 +1723,8 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
         a_.OpIBFE(lod_dest, dxbc::Src::LU(10), dxbc::Src::LU(12),
                   RequestTextureFetchConstantWord(tfetch_index, 4));
         a_.OpIToF(lod_dest, lod_src);
-        if (instr.attributes.use_register_lod) {
+        if (instr.attributes.use_register_lod &&
+            !(instr.attributes.use_computed_lod && !use_computed_lod)) {
           // Divide the fetch constant LOD bias by 32, and add the register LOD
           // and the instruction LOD bias.
           a_.OpMAd(lod_dest, lod_src, dxbc::Src::LF(1.0f / 32.0f),

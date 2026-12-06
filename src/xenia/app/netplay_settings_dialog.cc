@@ -547,7 +547,8 @@ void NetplaySettingsDialog::ActivateDiscordState(bool state) {
 
       if (user) {
         discord::DiscordPresence::PlayingTitle(
-            emulator->title_name(), xe::to_utf8(user->GetPresenceString()));
+            emulator->presence_title_name(),
+            xe::to_utf8(user->GetPresenceString()));
       }
     } else {
       discord::DiscordPresence::NotPlaying();

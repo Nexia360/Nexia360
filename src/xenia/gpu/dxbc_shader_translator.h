@@ -435,6 +435,8 @@ class DxbcShaderTranslator : public ShaderTranslator {
     float param_gen_window_offset[2];
     uint32_t param_gen_window_offset_padding[2];
 
+    float color_alpha_exp_bias[4];
+
    private:
     friend class DxbcShaderTranslator;
 
@@ -491,6 +493,8 @@ class DxbcShaderTranslator : public ShaderTranslator {
       kTextureIntegerScaleBits,
 
       kParamGenWindowOffset,
+
+      kColorAlphaExpBias,
 
       kCount,
     };

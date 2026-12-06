@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/filesystem.h"
@@ -22,6 +23,7 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/title_id_utils.h"
+#include "xenia/kernel/util/played_db.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam_content_device.h"
@@ -186,7 +188,31 @@ std::unique_ptr<ContentPackage> ContentManager::OpenPackage(
     return package->IsValidPackage() ? std::move(package) : nullptr;
   }
 }
-uint64_t ContentManager::PackageSizeOnDisk(const std::filesystem::path& path) {
+static constexpr std::string_view kShortcutLinkName = "nexia_shortcut.txt";
+
+static std::filesystem::path ShortcutTarget(
+    const std::filesystem::path& package) {
+  std::error_code ec;
+  const std::filesystem::path link = package / kShortcutLinkName;
+  if (!std::filesystem::is_regular_file(link, ec)) {
+    return {};
+  }
+  std::ifstream in(link, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  if (text.empty()) {
+    return {};
+  }
+  std::filesystem::path target = xe::to_path(text);
+  if (std::filesystem::is_regular_file(target, ec) &&
+      xe::utf8::lower_ascii(xe::path_to_utf8(target.filename())) ==
+          "default.xex") {
+    target = target.parent_path();
+  }
+  return std::filesystem::exists(target, ec) ? target : std::filesystem::path{};
+}
+
+static uint64_t SizeOfPath(const std::filesystem::path& path) {
   std::error_code ec;
   if (std::filesystem::is_regular_file(path, ec)) {
     const uint64_t size = std::filesystem::file_size(path, ec);
@@ -203,6 +229,11 @@ uint64_t ContentManager::PackageSizeOnDisk(const std::filesystem::path& path) {
     }
   }
   return total;
+}
+
+uint64_t ContentManager::PackageSizeOnDisk(const std::filesystem::path& path) {
+  const std::filesystem::path target = ShortcutTarget(path);
+  return SizeOfPath(target.empty() ? path : target);
 }
 
 std::unique_ptr<ContentPackage> ContentManager::OpenPackage(
@@ -1085,6 +1116,20 @@ X_RESULT ContentManager::GetContentThumbnail(const uint64_t xuid,
   } else if (auto package = OpenPackage(xuid, data); package) {
     // Package is not mounted. Fallback to opening package.
     result = package->GetThumbnail(buffer);
+  }
+
+  if ((result != X_ERROR_SUCCESS || buffer.empty()) &&
+      data.file_name() == "NexiaShortcut") {
+    Emulator* emulator = kernel_state_->emulator();
+    PlayedDB* played = emulator ? emulator->played_db() : nullptr;
+    if (played && played->is_open()) {
+      for (const PlayedTitle& title : played->GetRecent(0)) {
+        if (title.title_id == data.title_id && !title.icon.empty()) {
+          buffer = title.icon;
+          return X_ERROR_SUCCESS;
+        }
+      }
+    }
   }
 
   if (result == X_ERROR_SUCCESS ||

@@ -35,7 +35,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
     // prototyping stage (easier to do small granular updates with an
     // incremental counter).
-    static constexpr uint32_t kVersion = 19;
+    static constexpr uint32_t kVersion = 20;
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -325,7 +325,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // is carried in the EDRAM bases rather than the viewport.
     // 0 when it's in the viewport.
     float param_gen_window_offset[2];
-    uint32_t param_gen_window_offset_padding[2];
+    uint32_t vertex_index_min_max[2];
+
+    float color_alpha_exp_bias[4];
   };
 
   // Separate constant buffer for user clip planes
@@ -436,6 +438,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     bool signed_zero_inf_nan_preserve_float32;
     bool denorm_flush_to_zero_float32;
     bool rounding_mode_rte_float32;
+    bool rounding_mode_rtz_float32 = false;
 
     bool fragment_shader_sample_interlock;
 
@@ -672,6 +675,12 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
   void StartVertexOrTessEvalShaderBeforeMain();
   void StartVertexOrTessEvalShaderInMain();
+  spv::Id ClampVertexIndex(spv::Id vertex_index);
+  spv::Id TextureFetchLod(const ParsedTextureFetchInstruction& instr,
+                          spv::Id fetch_constant_word_4_signed,
+                          bool ignore_register_lod);
+  void TextureBorderColorFrac(const ParsedTextureFetchInstruction& instr,
+                              spv::Id& lane_0_out, spv::Id& lanes_1_3_out);
   void CompleteVertexOrTessEvalShaderInMain();
 
   void StartFragmentShaderBeforeMain();
@@ -746,6 +755,20 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // must be called with absolute values of operands - use GetAbsoluteOperand!
   spv::Id ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs,
                                  spv::Id operand_1_abs);
+  enum class ScalarEstimateOp : uint32_t {
+    kRcp,
+    kRsq,
+    kSqrt,
+    kExp,
+    kLog,
+  };
+  spv::Id ScalarEstimate(ScalarEstimateOp op, spv::Id value);
+  bool RoundsTowardZero() const;
+  bool RoundsTowardZeroInHardware() const;
+  spv::Id AluAdd(spv::Id a, spv::Id b);
+  spv::Id AluSubtract(spv::Id a, spv::Id b);
+  spv::Id AluMultiply(spv::Id a, spv::Id b);
+  spv::Id RoundTowardZero(spv::Id rounded, spv::Id error, spv::Id a, spv::Id b);
   // Pack/unpack two floats as Xbox 360 extended-range float16, where exponent
   // 31 is a large finite value (up to +-131008), not Inf/NaN.
   spv::Id PackFloat16x2ExtendedRange(spv::Id float2_value);
@@ -760,9 +783,6 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id ProcessVectorAluOperation(
       const ParsedAluInstruction& instr,
       uint8_t memexport_eM_potentially_written_before, bool& predicate_written);
-  // Reduces finite host approximations to a chosen mantissa width.
-  // We still don't know the exact precision or rounding.
-  spv::Id ReduceFloatPrecision(spv::Id value, uint32_t mantissa_bits);
   // Returns a float value to write to the previous scalar register and to the
   // destination. If the return value is ps itself (in the retain_prev case),
   // returns spv::NoResult (handled as a special case, so if it's retain_prev,
@@ -855,6 +875,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
                              float threshold_base, spv::Id threshold_offset,
                              float threshold_offset_scale, spv::Id alpha,
                              spv::Id& coverage_out);
+
+  spv::Id FSI_AlphaToMaskThresholdOffset(spv::Id alpha_to_mask_constant);
 
   // Alpha to coverage main function.
   void FSI_AlphaToMask();
@@ -1041,6 +1063,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantEdramBlendConstant,
     kSystemConstantTextureIntegerScaleBits,
     kSystemConstantParamGenWindowOffset,
+    kSystemConstantVertexIndexMinMax,
+    kSystemConstantColorAlphaExpBias,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_clip_plane_constants_;
@@ -1154,6 +1178,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // float3.
   spv::Id var_main_tfetch_gradients_h_;
   spv::Id var_main_tfetch_gradients_v_;
+  std::array<spv::Id, size_t(ScalarEstimateOp::kLog) + 1>
+      var_main_estimate_coefficients_;
   // float4[register_count()].
   spv::Id var_main_registers_;
   // Memory export variables are created only when needed.
@@ -1248,6 +1274,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // the exec-level predicate value, and can't merge two execs with the same
   // predicate condition anymore.
   bool cf_exec_predicate_written_;
+
+  bool alu_op_result_rounding_sensitive_ = false;
 };
 
 }  // namespace gpu

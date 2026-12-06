@@ -262,6 +262,25 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
       dxbc::Dest sc_dest(dxbc::Dest::R(system_temp_result_, 0b0010));
       dxbc::Dest ma_dest(dxbc::Dest::R(system_temp_result_, 0b0100));
       dxbc::Dest id_dest(dxbc::Dest::R(system_temp_result_, 0b1000));
+      dxbc::Src ma_src(dxbc::Src::R(system_temp_result_, dxbc::Src::kZZZZ));
+      auto emit_ma = [&](const dxbc::Src& axis_src) {
+        uint32_t ma_temp = PushSystemTemp();
+        a_.OpMul(dxbc::Dest::R(ma_temp, 0b0001), dxbc::Src::LF(2.0f), axis_src);
+        a_.OpMin(ma_dest, dxbc::Src::R(ma_temp, dxbc::Src::kXXXX),
+                 dxbc::Src::LF(FLT_MAX));
+        a_.OpMax(ma_dest, ma_src, dxbc::Src::LF(-FLT_MAX));
+        a_.OpGE(dxbc::Dest::R(ma_temp, 0b0010), -axis_src.Abs(),
+                dxbc::Src::LF(-FLT_MAX));
+        a_.OpMovC(ma_dest, dxbc::Src::R(ma_temp, dxbc::Src::kYYYY), ma_src,
+                  dxbc::Src::R(ma_temp, dxbc::Src::kXXXX));
+        a_.OpNE(dxbc::Dest::R(ma_temp, 0b0010), axis_src, axis_src);
+        a_.OpMovC(ma_dest, dxbc::Src::R(ma_temp, dxbc::Src::kYYYY), axis_src,
+                  ma_src);
+        a_.OpEq(dxbc::Dest::R(ma_temp, 0b0010), axis_src, dxbc::Src::LF(0.0f));
+        a_.OpMovC(ma_dest, dxbc::Src::R(ma_temp, dxbc::Src::kYYYY),
+                  dxbc::Src::LF(0.0f), ma_src);
+        PopSystemTemp();
+      };
       a_.OpIf(true, dxbc::Src::R(system_temp_result_, dxbc::Src::kXXXX));
       {
         // Z is the major axis.
@@ -280,7 +299,7 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
                     -cube_x_src, cube_x_src);
         }
         if (used_result_components & 0b0100) {
-          a_.OpMul(ma_dest, dxbc::Src::LF(2.0f), cube_z_src);
+          emit_ma(cube_z_src);
         }
         if (used_result_components & 0b1000) {
           a_.OpMovC(id_dest,
@@ -312,7 +331,7 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
             a_.OpMov(sc_dest, cube_x_src);
           }
           if (used_result_components & 0b0100) {
-            a_.OpMul(ma_dest, dxbc::Src::LF(2.0f), cube_y_src);
+            emit_ma(cube_y_src);
           }
           if (used_result_components & 0b1000) {
             a_.OpMovC(
@@ -340,7 +359,7 @@ void DxbcShaderTranslator::ProcessVectorAluOperation(
                 cube_z_src, -cube_z_src);
           }
           if (used_result_components & 0b0100) {
-            a_.OpMul(ma_dest, dxbc::Src::LF(2.0f), cube_x_src);
+            emit_ma(cube_x_src);
           }
           if (used_result_components & 0b1000) {
             a_.OpAnd(id_dest,
@@ -760,25 +779,8 @@ void DxbcShaderTranslator::ProcessScalarAluOperation(
       uint32_t test_temp = PushSystemTemp();
       if (instr.scalar_opcode == AluScalarOpcode::kMulsPrev2) {
         // Check if need to select the src0.a * ps case.
-        // ps != -FLT_MAX.
-        a_.OpNE(dxbc::Dest::R(test_temp, 0b0001), ps_src,
-                dxbc::Src::LF(-FLT_MAX));
-        // isfinite(ps), or |ps| <= FLT_MAX, or -|ps| >= -FLT_MAX, since
-        // -FLT_MAX is already loaded to an SGPR, this is also false if it's
-        // NaN.
-        a_.OpGE(dxbc::Dest::R(test_temp, 0b0010), -ps_src.Abs(),
-                dxbc::Src::LF(-FLT_MAX));
-        a_.OpAnd(dxbc::Dest::R(test_temp, 0b0001),
-                 dxbc::Src::R(test_temp, dxbc::Src::kXXXX),
-                 dxbc::Src::R(test_temp, dxbc::Src::kYYYY));
-        // isfinite(src0.b).
-        a_.OpGE(dxbc::Dest::R(test_temp, 0b0010), -operand_0_b.Abs(),
-                dxbc::Src::LF(-FLT_MAX));
-        a_.OpAnd(dxbc::Dest::R(test_temp, 0b0001),
-                 dxbc::Src::R(test_temp, dxbc::Src::kXXXX),
-                 dxbc::Src::R(test_temp, dxbc::Src::kYYYY));
-        // src0.b > 0 (need !(src0.b <= 0), but src0.b has already been checked
-        // for NaN).
+        a_.OpLT(dxbc::Dest::R(test_temp, 0b0001), dxbc::Src::LF(-FLT_MAX),
+                ps_src);
         a_.OpLT(dxbc::Dest::R(test_temp, 0b0010), dxbc::Src::LF(0.0f),
                 operand_0_b);
         a_.OpAnd(dxbc::Dest::R(test_temp, 0b0001),
@@ -1061,7 +1063,7 @@ void DxbcShaderTranslator::ProcessScalarAluOperation(
       // vertex explosions with the default round-to-nearest behavior.
       // Real hardware rounding behavior needs to be verified.
       a_.OpMul(ps_dest, operand_0_a, operand_1);
-      if (cvars::mulsc_round_toward_zero) {
+      if (cvars::alu_round_toward_zero) {
         // DXBC mad isn't guaranteed to stay fused, so recover the product
         // error with a Veltkamp split and Dekker error sum instead.
         uint32_t split_temp = PushSystemTemp();

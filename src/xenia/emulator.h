@@ -126,6 +126,12 @@ class Emulator {
   // Name of the title in the default language.
   const std::string& title_name() const { return title_name_; }
 
+  const std::string& presence_title_name() const {
+    return xna_game_name_.empty() ? title_name_ : xna_game_name_;
+  }
+
+  const std::vector<uint8_t>& xna_game_icon() const { return xna_game_icon_; }
+
   // Version of the title as a string.
   const std::string& title_version() const { return title_version_; }
 
@@ -488,6 +494,8 @@ class Emulator {
   // The XBLIG package Xna_TitleLauncher.xex was pointed at, so the played list
   // records the game rather than the shim running it.
   std::filesystem::path xna_guest_package_;
+  std::string xna_game_name_;
+  std::vector<uint8_t> xna_game_icon_;
   std::unique_ptr<kernel::NetworkAdapterManager> network_adapter_manager_;
   std::unique_ptr<kernel::UPnP> upnp_;
   std::unique_ptr<kernel::util::TitleUpdateManager> title_update_manager_;

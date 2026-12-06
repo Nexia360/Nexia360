@@ -1869,7 +1869,7 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
 
     if (cvars::discord_presence_user_index == user_index) {
       kernel_state()->emulator()->on_presence_change(
-          kernel_state()->emulator()->title_name(), updated_presence);
+          kernel_state()->emulator()->presence_title_name(), updated_presence);
     }
   }
 

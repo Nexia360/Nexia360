@@ -2530,8 +2530,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   // vertexPipelineStoresAndAtomics is not supported, convert the vertex shader
   // to a compute shader and dispatch it after the draw if the draw doesn't use
   // tessellation.
-  if (vertex_shader->memexport_eM_written() != 0 &&
-      device_properties.vertexPipelineStoresAndAtomics) {
+  const bool memexport_used_vertex =
+      vertex_shader->memexport_eM_written() != 0 &&
+      device_properties.vertexPipelineStoresAndAtomics;
+  if (memexport_used_vertex) {
     draw_util::AddMemExportRanges(regs, *vertex_shader, memexport_ranges_);
   }
 
@@ -2556,7 +2558,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   } else {
     // Disabling pixel shader for this case is also required by the pipeline
     // cache.
-    if (memexport_ranges_.empty()) {
+    if (!memexport_used_vertex) {
       // This draw has no effect.
       return true;
     }
@@ -5294,6 +5296,13 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     system_constants_.param_gen_window_offset[i] = param_gen_window_offset[i];
   }
 
+  uint32_t vertex_index_min = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  uint32_t vertex_index_max = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  dirty |= system_constants_.vertex_index_min_max[0] != vertex_index_min;
+  dirty |= system_constants_.vertex_index_min_max[1] != vertex_index_max;
+  system_constants_.vertex_index_min_max[0] = vertex_index_min;
+  system_constants_.vertex_index_min_max[1] = vertex_index_max;
+
   // Point size.
   if (vgt_draw_initiator.prim_type == xenos::PrimitiveType::kPointList) {
     auto pa_su_point_minmax = regs.Get<reg::PA_SU_POINT_MINMAX>();
@@ -5452,6 +5461,7 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     float color_exp_bias_scale;
     *reinterpret_cast<int32_t*>(&color_exp_bias_scale) =
         UINT32_C(0x3F800000) + (color_exp_bias << 23);
+    float color_alpha_exp_bias_scale = color_exp_bias_scale;
     if (render_target_cache_->GetPath() ==
             RenderTargetCache::Path::kHostRenderTargets &&
         (color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16 &&
@@ -5463,9 +5473,17 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
       // blending correctness, but getting the full range apart from -32,
       // which SNORM folds into -32767/1024.
       color_exp_bias_scale *= 1024.0f / 32767.0f;
+      if (color_info.color_format ==
+              xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
+          ((normalized_color_mask >> (4 * i + 3)) & 1)) {
+        color_alpha_exp_bias_scale *= 1024.0f / 32767.0f;
+      }
     }
     dirty |= system_constants_.color_exp_bias[i] != color_exp_bias_scale;
     system_constants_.color_exp_bias[i] = color_exp_bias_scale;
+    dirty |=
+        system_constants_.color_alpha_exp_bias[i] != color_alpha_exp_bias_scale;
+    system_constants_.color_alpha_exp_bias[i] = color_alpha_exp_bias_scale;
     if (edram_fragment_shader_interlock) {
       dirty |=
           system_constants_.edram_rt_keep_mask[i][0] != rt_keep_masks[i][0];

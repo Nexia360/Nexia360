@@ -5380,6 +5380,7 @@ XE_NOINLINE void D3D12CommandProcessor::UpdateSystemConstantValues_Impl(
     int32_t color_exp_bias = color_info.color_exp_bias;
     auto color_exp_bias_scale = xe::memory::Reinterpret<float>(
         int32_t(0x3F800000 + (color_exp_bias << 23)));
+    float color_alpha_exp_bias_scale = color_exp_bias_scale;
     if (color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16 ||
         color_info.color_format ==
             xenos::ColorRenderTargetFormat::k_16_16_16_16) {
@@ -5390,13 +5391,21 @@ XE_NOINLINE void D3D12CommandProcessor::UpdateSystemConstantValues_Impl(
         // blending correctness, but getting the full range apart from -32,
         // which SNORM folds into -32767/1024.
         color_exp_bias_scale *= 1024.0f / 32767.0f;
+        if (color_info.color_format ==
+                xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
+            ((normalized_color_mask >> (4 * i + 3)) & 1)) {
+          color_alpha_exp_bias_scale *= 1024.0f / 32767.0f;
+        }
       }
     }
 
     update_dirty_floatmask(system_constants_.color_exp_bias[i],
                            color_exp_bias_scale);
+    update_dirty_floatmask(system_constants_.color_alpha_exp_bias[i],
+                           color_alpha_exp_bias_scale);
 
     system_constants_.color_exp_bias[i] = color_exp_bias_scale;
+    system_constants_.color_alpha_exp_bias[i] = color_alpha_exp_bias_scale;
     if constexpr (edram_rov_used) {
       update_dirty_uint32_cmp(system_constants_.edram_rt_keep_mask[i][0],
                               rt_keep_masks[i][0]);
