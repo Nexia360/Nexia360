@@ -117,16 +117,28 @@ DiscImageDevice::Error DiscImageDevice::ReadAllEntries(
   root_entry->attributes_ = kFileAttributeDirectory;
   root_entry_ = std::unique_ptr<Entry>(root_entry);
 
-  if (!ReadEntry(state, root_buffer, 0, root_entry)) {
+  if (!ReadDirectory(state, root_buffer, root_entry)) {
     return Error::kErrorOutOfMemory;
   }
 
   return Error::kSuccess;
 }
 
+bool DiscImageDevice::ReadDirectory(ParseState* state, const uint8_t* buffer,
+                                    DiscImageEntry* parent) {
+  DirectoryListing listing;
+  if (!ReadEntry(state, buffer, 0, parent, &listing)) {
+    return false;
+  }
+  for (auto& [ordinal, entry] : listing) {
+    parent->children_.emplace_back(std::move(entry));
+  }
+  return true;
+}
+
 bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
-                                uint16_t entry_ordinal,
-                                DiscImageEntry* parent) {
+                                uint16_t entry_ordinal, DiscImageEntry* parent,
+                                DirectoryListing* listing) {
   const uint8_t* p = buffer + (entry_ordinal * 4);
 
   uint16_t node_l = xe::load<uint16_t>(p + 0);
@@ -137,7 +149,7 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
   uint8_t name_length = xe::load<uint8_t>(p + 13);
   auto name_buffer = reinterpret_cast<const char*>(p + 14);
 
-  if (node_l && !ReadEntry(state, buffer, node_l, parent)) {
+  if (node_l && !ReadEntry(state, buffer, node_l, parent, listing)) {
     return false;
   }
 
@@ -173,7 +185,7 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
       // Read child list.
       uint8_t* folder_ptr =
           state->ptr + state->game_offset + (sector * kXESectorSize);
-      if (!ReadEntry(state, folder_ptr, 0, entry.get())) {
+      if (!ReadDirectory(state, folder_ptr, entry.get())) {
         return false;
       }
     }
@@ -183,11 +195,10 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
     entry->data_size_ = length;
   }
 
-  // Add to parent.
-  parent->children_.emplace_back(std::move(entry));
+  listing->emplace(entry_ordinal, std::move(entry));
 
   // Read next file in the list.
-  if (node_r && !ReadEntry(state, buffer, node_r, parent)) {
+  if (node_r && !ReadEntry(state, buffer, node_r, parent, listing)) {
     return false;
   }
 

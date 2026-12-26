@@ -167,15 +167,22 @@ int InitializeWin32App(const std::string_view app_name) {
 #endif
       XE_BUILD_BRANCH "@" XE_BUILD_COMMIT_SHORT " on " XE_BUILD_DATE);
 
-  // Request high-performance timing and scheduling.
+  return 0;
+}
+
+void RequestWin32HighPerformance() {
+  static bool requested = false;
+  if (requested) {
+    return;
+  }
+  requested = true;
+
   if (cvars::win32_high_resolution_timer) {
     RequestWin32HighResolutionTimer();
   }
   if (cvars::win32_mmcss) {
     RequestWin32MMCSS();
   }
-
-  return 0;
 }
 
 void ShutdownWin32App() { xe::ShutdownLogging(); }

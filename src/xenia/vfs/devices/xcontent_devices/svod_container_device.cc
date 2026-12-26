@@ -112,11 +112,25 @@ XContentContainerDevice::Result SvodContainerDevice::Read() {
   root_entry_ = std::unique_ptr<Entry>(root_entry);
 
   // Traverse all child entries
-  return ReadEntry(root_d->block, 0, root_entry);
+  return ReadDirectory(root_d->block, root_entry);
+}
+
+SvodContainerDevice::Result SvodContainerDevice::ReadDirectory(
+    uint32_t block, SvodContainerEntry* parent) {
+  DirectoryListing listing;
+  const Result result = ReadEntry(block, 0, parent, &listing);
+  if (result != Result::kSuccess) {
+    return result;
+  }
+  for (auto& [ordinal, entry] : listing) {
+    parent->children_.emplace_back(std::move(entry));
+  }
+  return Result::kSuccess;
 }
 
 SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
-    uint32_t block, uint32_t ordinal, SvodContainerEntry* parent) {
+    uint32_t block, uint32_t ordinal, SvodContainerEntry* parent,
+    DirectoryListing* listing) {
   // For games with a large amount of files, the ordinal offset can overrun
   // the current block and potentially hit a hash block.
   size_t ordinal_offset = ordinal * 0x4;
@@ -170,7 +184,7 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
 
   // Read the left node
   if (dir_entry.node_l) {
-    auto node_result = ReadEntry(block, dir_entry.node_l, parent);
+    auto node_result = ReadEntry(block, dir_entry.node_l, parent, listing);
     if (node_result != Result::kSuccess) {
       return node_result;
     }
@@ -197,7 +211,7 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
 
     if (dir_entry.length) {
       // If length is greater than 0, traverse the directory's children
-      auto directory_result = ReadEntry(dir_entry.data_block, 0, entry.get());
+      auto directory_result = ReadDirectory(dir_entry.data_block, entry.get());
       if (directory_result != Result::kSuccess) {
         return directory_result;
       }
@@ -244,11 +258,11 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
     }
   }
 
-  parent->children_.emplace_back(std::move(entry));
+  listing->emplace(ordinal, std::move(entry));
 
   // Read the right node.
   if (dir_entry.node_r) {
-    auto node_result = ReadEntry(block, dir_entry.node_r, parent);
+    auto node_result = ReadEntry(block, dir_entry.node_r, parent, listing);
     if (node_result != Result::kSuccess) {
       return node_result;
     }

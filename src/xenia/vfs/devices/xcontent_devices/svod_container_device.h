@@ -50,8 +50,10 @@ class SvodContainerDevice : public XContentContainerDevice {
   Result LoadHostFiles(const size_t data_file_count) override;
 
   Result Read() override;
+  using DirectoryListing = std::map<uint32_t, std::unique_ptr<Entry>>;
+  Result ReadDirectory(uint32_t block, SvodContainerEntry* parent);
   Result ReadEntry(uint32_t sector, uint32_t ordinal,
-                   SvodContainerEntry* parent);
+                   SvodContainerEntry* parent, DirectoryListing* listing);
   void BlockToOffset(size_t sector, size_t* address, size_t* file_index) const;
 
   Result SetLayout(size_t& magic_offset);

@@ -2988,6 +2988,8 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
         [this]() { on_shader_storage_initialization(false); });
   }
 
+  kernel::ResetThreadCpuRotation();
+
   auto main_thread = kernel_state_->LaunchModule(module);
   if (!main_thread) {
     return X_STATUS_UNSUCCESSFUL;

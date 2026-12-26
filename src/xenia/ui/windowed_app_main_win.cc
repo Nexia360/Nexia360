@@ -439,6 +439,7 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE hinstance_prev,
     xe::InitializeWin32App(app->GetName());
 
     if (app->OnInitialize()) {
+      xe::RequestWin32HighPerformance();
       // TODO(Triang3l): Rework this, need to initialize the console properly,
       // disable has_console_attached_ by default in windowed apps, and attach
       // only if needed.

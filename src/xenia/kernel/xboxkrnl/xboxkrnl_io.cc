@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include <atomic>
+
 #include "xenia/base/logging.h"
 #include "xenia/kernel/info/file.h"
 #include "xenia/kernel/kernel_state.h"
@@ -149,11 +151,20 @@ dword_result_t NtOpenFile_entry(
 }
 DECLARE_XBOXKRNL_EXPORT1(NtOpenFile, kFileSystem, kImplemented);
 
+static void SetRequestRegisters(cpu::ppc::PPCContext* context) {
+  static std::atomic<uint32_t> request_count{0x10000};
+  context->r[0] = 0;
+  context->r[4] = 0;
+  context->r[5] = 0;
+  context->r[6] = ++request_count;
+}
+
 dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
                                 lpvoid_t apc_routine_ptr, lpvoid_t apc_context,
                                 pointer_t<X_IO_STATUS_BLOCK> io_status_block,
                                 lpvoid_t buffer, dword_t buffer_length,
-                                lpqword_t byte_offset_ptr) {
+                                lpqword_t byte_offset_ptr,
+                                const ppc_context_t& context) {
   X_STATUS result = X_STATUS_SUCCESS;
 
   bool signal_event = false;
@@ -243,6 +254,10 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
 
   if (ev && signal_event) {
     ev->Set(0, false);
+  }
+
+  if (signal_event) {
+    SetRequestRegisters(context);
   }
 
   return pending ? X_STATUS_PENDING : result;
@@ -341,7 +356,8 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
                                  function_t apc_routine, lpvoid_t apc_context,
                                  pointer_t<X_IO_STATUS_BLOCK> io_status_block,
                                  lpvoid_t buffer, dword_t buffer_length,
-                                 lpqword_t byte_offset_ptr) {
+                                 lpqword_t byte_offset_ptr,
+                                 const ppc_context_t& context) {
   X_STATUS result = X_STATUS_SUCCESS;
 
   // Grab event to signal.
@@ -421,6 +437,10 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
 
   if (ev && signal_event) {
     ev->Set(0, false);
+  }
+
+  if (signal_event) {
+    SetRequestRegisters(context);
   }
 
   return pending ? X_STATUS_PENDING : result;

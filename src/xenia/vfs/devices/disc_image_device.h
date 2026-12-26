@@ -10,6 +10,7 @@
 #ifndef XENIA_VFS_DEVICES_DISC_IMAGE_DEVICE_H_
 #define XENIA_VFS_DEVICES_DISC_IMAGE_DEVICE_H_
 
+#include <map>
 #include <memory>
 #include <string>
 
@@ -75,8 +76,12 @@ class DiscImageDevice : public Device {
   Error Verify(ParseState* state);
   bool VerifyMagic(ParseState* state, size_t offset);
   Error ReadAllEntries(ParseState* state, const uint8_t* root_buffer);
+  using DirectoryListing = std::map<uint32_t, std::unique_ptr<Entry>>;
+  bool ReadDirectory(ParseState* state, const uint8_t* buffer,
+                     DiscImageEntry* parent);
   bool ReadEntry(ParseState* state, const uint8_t* buffer,
-                 uint16_t entry_ordinal, DiscImageEntry* parent);
+                 uint16_t entry_ordinal, DiscImageEntry* parent,
+                 DirectoryListing* listing);
 };
 
 }  // namespace vfs
