@@ -2514,7 +2514,7 @@ dword_result_t XamIptvGetServiceName_entry(lpdword_t service_name_ptr) {
       X_CONFIG_CATEGORY::XCONFIG_IPTV_CATEGORY,
       XCONFIG_IPTV_SERVICE_PROVIDER_NAME, data_ptr);
   if (*data_ptr == u'\0') {
-    xe::string_util::copy_and_swap_truncating(data_ptr, u"Xenia TV", 9);
+    xe::string_util::copy_and_swap_truncating(data_ptr, u"Nexia TV", 9);
   }
   *service_name_ptr = address;
 

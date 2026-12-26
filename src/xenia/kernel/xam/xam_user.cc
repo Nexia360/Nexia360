@@ -2301,7 +2301,7 @@ dword_result_t XamUserCreateStatsEnumerator_entry(
       const uint32_t entry_count = row_index + 1;
 
       // Dummy players
-      const std::string gamertag = fmt::format("Xenia User {}", entry_count);
+      const std::string gamertag = fmt::format("Nexia User {}", entry_count);
       xe::string_util::copy_truncating(row_ptr.gamertag, gamertag.c_str(),
                                        sizeof(row_ptr.gamertag));
 

@@ -133,7 +133,7 @@ void XConfig::SetDefaults() {
   xconfig_data_.user.tz_dlt_bias = tz.tz_dlt_bias;
 
   xe::string_util::copy_and_swap_truncating(
-      xconfig_data_.iptv.service_provider_name.data(), u"Xenia TV",
+      xconfig_data_.iptv.service_provider_name.data(), u"Nexia TV",
       xconfig_data_.iptv.service_provider_name.size());
 }
 

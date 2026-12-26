@@ -28,7 +28,7 @@
 
 DEFINE_bool(
     vulkan_log_debug_messages, true,
-    "Write Vulkan VK_EXT_debug_utils messages to the Xenia log, as opposed to "
+    "Write Vulkan VK_EXT_debug_utils messages to the Nexia log, as opposed to "
     "the OS debug output.",
     "Vulkan");
 
@@ -460,7 +460,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
 
   if (with_surface && !VulkanPresenter::GetSurfaceTypesSupportedByInstance(
                           vulkan_instance->extensions_)) {
-    XELOGE("The Vulkan instance doesn't support surface types used by Xenia");
+    XELOGE("The Vulkan instance doesn't support surface types used by Nexia");
     return nullptr;
   }
 

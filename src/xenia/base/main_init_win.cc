@@ -22,15 +22,14 @@ class StartupCpuFeatureCheck {
     const char* error_message = nullptr;
     if (!cpu.has(Xbyak::util::Cpu::tAVX)) {
       error_message =
-          "Your CPU does not support AVX, which is required by Xenia. See "
-          "the "
-          "FAQ for system requirements at https://xenia.jp";
+          "Your CPU does not support AVX, which is required by Nexia. See "
+          "https://github.com/Nexia360/Nexia360 for more information.";
     }
     if (error_message == nullptr) {
       return;
     } else {
       // TODO(gibbed): detect app type and printf instead, if needed?
-      MessageBoxA(nullptr, error_message, "Xenia Error",
+      MessageBoxA(nullptr, error_message, "Nexia Error",
                   MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
       ExitProcess(static_cast<uint32_t>(-1));
     }

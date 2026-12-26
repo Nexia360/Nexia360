@@ -181,7 +181,7 @@ DEFINE_uint32(
     "but may be reduced on resolutions like 4K or 8K in case the performance "
     "impact of multiple FSR upsampling passes is too high, or if softer edges "
     "are desired.\n"
-    "The default value is the maximum internally supported by Xenia.",
+    "The default value is the maximum internally supported by Nexia.",
     "Display");
 DEFINE_double(
     postprocess_ffx_fsr_sharpness_reduction,
@@ -209,7 +209,7 @@ DEFINE_int32(recent_titles_entry_amount, 10,
              "General");
 DEFINE_bool(disable_doubleclick_fullscreen, false,
             "Allows the user to disable the behavior where a fast double-click "
-            "causes Xenia to enter fullscreen mode.",
+            "causes Nexia to enter fullscreen mode.",
             "General");
 
 namespace xe {
@@ -1304,7 +1304,7 @@ bool EmulatorWindow::Initialize() {
     help_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
     help_menu->AddChild(MenuItem::Create(
         MenuItem::Type::kString, "&About...",
-        []() { LaunchWebBrowser("https://xenia.jp/about/"); }));
+        []() { LaunchWebBrowser("https://github.com/Nexia360/Nexia360"); }));
   }
   main_menu->AddChild(std::move(help_menu));
 
@@ -2371,8 +2371,8 @@ void EmulatorWindow::CpuTimeScalarSetDouble() {
 
 void EmulatorWindow::CpuBreakIntoDebugger() {
   if (!cvars::debug) {
-    xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer_.get(), "Xenia Debugger",
-                                        "Xenia must be launched with the "
+    xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer_.get(), "Nexia Debugger",
+                                        "Nexia must be launched with the "
                                         "--debug flag in order to enable "
                                         "debugging.");
     return;
@@ -3589,7 +3589,7 @@ xe::X_STATUS EmulatorWindow::RunTitle(
         xe::SimpleMessageBoxType::Error,
         fmt::format(
             "Unsupported format!\n"
-            "Xenia does not support running software in an archived format."));
+            "Nexia does not support running software in an archived format."));
 
     return X_STATUS_UNSUCCESSFUL;
   }
@@ -3615,7 +3615,7 @@ xe::X_STATUS EmulatorWindow::RunTitle(
     if (!kernel::xna::XnaRuntimeInstallPending()) {
       xe::ui::ImGuiDialog::ShowMessageBox(
           imgui_drawer_.get(), "Title Launch Failed!",
-          "Failed to launch title.\n\nCheck xenia.log for technical details.");
+          "Failed to launch title.\n\nCheck nexia.log for technical details.");
     }
 
     emulator_->file_system()->Clear();

@@ -2809,8 +2809,8 @@ X_HRESULT XLiveBaseApp::XOfferingSubscriptionEnumerate(uint32_t buffer_ptr) {
       memory_->HostToGuestVirtual(std::to_address(subscriptions_info_ptr));
 
   const std::vector<std::u16string> memberships = {
-      u"Premium Xenia Canary",
-      u"Premium Lite Xenia Canary",
+      u"Premium Nexia360",
+      u"Premium Lite Nexia360",
   };
 
   char16_t* offer_names_ptr = reinterpret_cast<char16_t*>(

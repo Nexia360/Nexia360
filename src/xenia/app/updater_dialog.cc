@@ -538,7 +538,7 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
           float btn_width = (ImGui::GetContentRegionAvail().x * 0.5f) -
                             (ImGui::GetStyle().ItemSpacing.x * 0.5f);
 
-          ImGui::Text("Multiple instances of Xenia Canary are running.");
+          ImGui::Text("Multiple instances of Nexia360 are running.");
           ImGui::Spacing();
           ImGui::TextWrapped(
               "Please close all other instances before applying the update.");
@@ -562,7 +562,7 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
         }
 
         if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip("Xenia will restart and apply the update.");
+          ImGui::SetTooltip("Nexia will restart and apply the update.");
         }
 
         if (applying_update_failed_) {
@@ -830,10 +830,10 @@ void UpdaterCompletionDialog::OnDraw(ImGuiIO& io) {
 
       ImGui::Separator();
 
-      ImGui::Text("To update Xenia Canary manually:");
+      ImGui::Text("To update Nexia360 manually:");
       ImGui::Text(
           fmt::format("1. Extract the zip file: {}", artifact_name_).c_str());
-      ImGui::Text("2. Replace the current Xenia executable with the new one.");
+      ImGui::Text("2. Replace the current Nexia executable with the new one.");
       ImGui::Text("3. Delete the zip file.");
     }
 

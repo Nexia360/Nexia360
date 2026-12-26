@@ -117,7 +117,7 @@ DEFINE_bool(allow_game_relative_writes, false,
 DECLARE_bool(allow_plugins);
 
 DEFINE_int32(priority_class, 0,
-             "Forces Xenia to use different process priority than default one. "
+             "Forces Nexia to use different process priority than default one. "
              "It might affect performance and cause unexpected bugs. Possible "
              "values: 0 - Normal, 1 - Above normal, 2 - High",
              "General");
@@ -194,13 +194,13 @@ Emulator::Emulator(const std::filesystem::path& command_line,
   if (!(persistent_flags & EmulatorFlagDisclaimerAcknowledged)) {
     if ((MessageBoxW(
              nullptr,
-             L"DISCLAIMER: Xenia is not for enabling illegal activity, and "
+             L"DISCLAIMER: Nexia is not for enabling illegal activity, and "
              "support is unavailable for illegally obtained software.\n\n"
              "Please respect this policy as no further reminders will be "
              "given.\n\nThe quickstart guide explains how to use digital or "
              "physical games from your Xbox 360 console.\n\nWould you like "
              "to open it?",
-             L"Xenia", MB_YESNO | MB_ICONQUESTION) == IDYES)) {
+             L"Nexia", MB_YESNO | MB_ICONQUESTION) == IDYES)) {
       LaunchWebBrowser(
           "https://github.com/xenia-canary/xenia-canary/wiki/"
           "Quickstart#how-to-rip-games");
@@ -1355,7 +1355,7 @@ X_STATUS Emulator::DataMigration(const uint64_t xuid) {
 
   if (failure_count) {
     migration_status_message.append(
-        " For more information check xenia.log file.");
+        " For more information check nexia.log file.");
   }
   new xe::ui::HostNotificationWindow(imgui_drawer_, "Migration Status",
                                      migration_status_message, 0);
@@ -2519,7 +2519,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
 
   std::string crash_dlg = fmt::format(
       "The guest has crashed.\n\n"
-      "Xenia has now paused itself.\n\n"
+      "Nexia has now paused itself.\n\n"
       "{}",
       crash_msg);
   // Display a dialog telling the user the guest has crashed.

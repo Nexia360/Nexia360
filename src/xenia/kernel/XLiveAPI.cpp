@@ -48,7 +48,7 @@ extern "C" {
 #include "xenia/kernel/util/shim_utils.h"
 
 DEFINE_string(api_address, "https://nexia360hub.com/",
-              "Xenia Server Address e.g. IP:PORT", "Live");
+              "Nexia Hub Server Address e.g. IP:PORT", "Live");
 
 DEFINE_string(
     api_list, "https://xenia-netplay-2a0298c0e3f4.herokuapp.com/,",

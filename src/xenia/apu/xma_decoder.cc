@@ -66,7 +66,7 @@ DEFINE_string(
     "Decoder version used to process XMA audio.\n"
     "Use: [fake, master, old, new]\n"
     " fake: \n  No audio will be decoded.\n"
-    " master: \n  Version of decoder exactly like on base version of Xenia.\n"
+    " master: \n  Version of decoder exactly like on the original emulator.\n"
     " old: \n  Decoder based on master version of decoder with few "
     "improvements.\n"
     " new: \n  New version of decoder. Provides highest stability, but isn't "

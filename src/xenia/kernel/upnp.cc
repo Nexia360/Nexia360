@@ -191,18 +191,17 @@ int32_t UPnP::AddPort(std::string addr, uint16_t internal_port,
   const std::string lease_time_str =
       fmt::format("{}", default_lease_time_.count());
 
-  int result =
-      UPNP_AddPortMapping(igd_urls_.controlURL, igd_data_.first.servicetype,
-                          external_port_str.c_str(), internal_port_str.c_str(),
-                          addr.c_str(), "Xenia Canary Netplay",
-                          protocol.c_str(), nullptr, lease_time_str.c_str());
+  int result = UPNP_AddPortMapping(
+      igd_urls_.controlURL, igd_data_.first.servicetype,
+      external_port_str.c_str(), internal_port_str.c_str(), addr.c_str(),
+      "Nexia360", protocol.c_str(), nullptr, lease_time_str.c_str());
 
   if (result ==
       static_cast<int>(UPnPErrorCodes::OnlyPermanentLeasesSupported)) {
     result = UPNP_AddPortMapping(
         igd_urls_.controlURL, igd_data_.first.servicetype,
         external_port_str.c_str(), internal_port_str.c_str(), addr.c_str(),
-        "Xenia Canary Netplay", protocol.c_str(), nullptr, "0");
+        "Nexia360", protocol.c_str(), nullptr, "0");
 
     leases_supported_ = false;
   }

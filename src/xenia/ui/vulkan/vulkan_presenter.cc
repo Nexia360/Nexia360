@@ -566,7 +566,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
           (Surface::TypeFlags(1) << surface_type))) {
       XELOGE(
           "VulkanPresenter: Tried to create a Vulkan surface for an "
-          "unsupported Xenia surface type");
+          "unsupported Nexia surface type");
       return SurfacePaintConnectResult::kFailureSurfaceUnusable;
     }
     VkResult vulkan_surface_create_result = VK_ERROR_UNKNOWN;
@@ -622,7 +622,7 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         assert_unhandled_case(surface_type);
         XELOGE(
             "VulkanPresenter: Tried to create a Vulkan surface for an "
-            "unknown Xenia surface type");
+            "unknown Nexia surface type");
         return SurfacePaintConnectResult::kFailureSurfaceUnusable;
     }
     if (vulkan_surface_create_result != VK_SUCCESS) {

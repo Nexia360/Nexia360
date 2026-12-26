@@ -56,15 +56,15 @@ void ShowSimpleMessageBox(SimpleMessageBoxType type,
   switch (type) {
     default:
     case SimpleMessageBoxType::Help:
-      title = L"Xenia Help";
+      title = L"NexiaHelp";
       type_flags |= MB_ICONINFORMATION;
       break;
     case SimpleMessageBoxType::Warning:
-      title = L"Xenia Warning";
+      title = L"NexiaWarning";
       type_flags |= MB_ICONWARNING;
       break;
     case SimpleMessageBoxType::Error:
-      title = L"Xenia Error";
+      title = L"NexiaError";
       type_flags |= MB_ICONERROR;
       break;
   }

@@ -16,8 +16,8 @@
 #include "xenia/ui/imgui_drawer.h"
 #include "xenia/ui/presenter.h"
 
-DEFINE_int32(window_size_x, 1280, "Xenia window width", "UI");
-DEFINE_int32(window_size_y, 720, "Xenia window height", "UI");
+DEFINE_int32(window_size_x, 1280, "Nexia windowwidth", "UI");
+DEFINE_int32(window_size_y, 720, "Nexia windowheight", "UI");
 
 namespace xe {
 namespace ui {

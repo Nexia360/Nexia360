@@ -70,7 +70,7 @@ bool SDLHelper::SetHints() {
 
   suc &= setHint(SDL_HINT_AUDIO_CATEGORY, "playback");
 
-  suc &= setHint(SDL_HINT_AUDIO_DEVICE_APP_NAME, "xenia emulator");
+  suc &= setHint(SDL_HINT_AUDIO_DEVICE_APP_NAME, "Nexia360");
 
   return suc;
 }

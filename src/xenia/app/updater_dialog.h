@@ -105,7 +105,7 @@ class UpdaterCompletionDialog final : public ui::ImGuiDialog {
   bool show_update_log_ = false;
   bool updated_ = false;
   std::string artifact_name_ = "";
-  std::string_view update_log_filename_ = "xenia_canary_update.log";
+  std::string_view update_log_filename_ = "nexia360_update.log";
   EmulatorWindow* emulator_window_;
 };
 

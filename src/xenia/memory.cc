@@ -1393,7 +1393,7 @@ bool Memory::MapUserPage(uint32_t window_offset, bool allow_fallback) {
           : state == UserPageState::kScattered ? "scatters the 4 KB pages of"
           : state == UserPageState::kUnaligned
               ? "can't align a view with"
-              : "names memory xenia can't map for",
+              : "names memory Nexia can't map for",
           page, unmapped_count);
     }
   }

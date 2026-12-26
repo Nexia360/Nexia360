@@ -19,7 +19,7 @@
 DEFINE_bool(
     vulkan_validation, false,
     "Enable the Vulkan validation layer (VK_LAYER_KHRONOS_validation). "
-    "Messages will be written to the Xenia log if 'vulkan_log_debug_messages' "
+    "Messages will be written to the Nexia log if 'vulkan_log_debug_messages' "
     "is enabled, or to the OS debug output otherwise.",
     "Vulkan");
 

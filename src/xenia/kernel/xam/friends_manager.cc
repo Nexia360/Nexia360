@@ -397,7 +397,7 @@ X_ONLINE_FRIEND FriendsManager::GenerateDummyFriend() const {
   // std::memcpy(dummy_friend.xnkidInvite.ab, &xnkidInvite, sizeof(XNKID));
 
   std::string gamertag = fmt::format("Player {}", dist(gen));
-  std::u16string rich_presence = u"Playing on Xenia";
+  std::u16string rich_presence = u"Playing on Nexia";
 
   xe::string_util::copy_truncating(dummy_friend.Gamertag, gamertag.c_str(),
                                    xe::countof(dummy_friend.Gamertag));

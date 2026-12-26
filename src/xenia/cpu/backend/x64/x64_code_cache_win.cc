@@ -241,7 +241,7 @@ Win32X64CodeCache::RequestUnwindReservation(uint8_t* entry_address) {
     xe::FatalError(
         "Unwind table count (unwind_table_count_) exceeded maximum! Please "
         "report this to "
-        "Xenia/Canary developers");
+        "Nexia developers");
   }
 #else
   assert_false(unwind_table_count_ >= kMaximumFunctionCount);

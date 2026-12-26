@@ -52,7 +52,7 @@ uint32_t Updater::GetRequest(const std::string& endpoint,
   }
 
   curl_easy_setopt(curl, CURLOPT_URL, endpoint.c_str());
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "xenia-canary");
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "nexia360");
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteResponceToMemoryCallback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response_buffer);
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -536,7 +536,7 @@ uint32_t Updater::DownloadFile(
                                         .cancelled = &cancel_flag};
 
   curl_easy_setopt(curl, CURLOPT_URL, file_endpoint.c_str());
-  curl_easy_setopt(curl, CURLOPT_USERAGENT, "xenia-canary");
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "nexia360");
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteResponceToMemoryCallback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response_buffer);
@@ -740,7 +740,7 @@ bool Updater::UpdateAndRestart(const std::filesystem::path& zip_path) {
   const auto update_script_path = executable_parent / update_script_filename;
   const auto zip_filename = zip_path.filename().string();
 
-  const auto update_log_filename = "xenia_canary_update.log";
+  const auto update_log_filename = "nexia360_update.log";
   const auto backup_folder_name = "canary_netplay_old";
 
   if (std::filesystem::exists(update_script_path, ec) && !ec) {
@@ -760,22 +760,22 @@ bool Updater::UpdateAndRestart(const std::filesystem::path& zip_path) {
   script_content = fmt::format(
       "@echo off\n"
       "set LOG_FILE=\"{1}\\{5}\"\n"
-      "echo [INF] Starting Xenia update script > %LOG_FILE%\n"
+      "echo [INF] Starting Nexia update script > %LOG_FILE%\n"
       "echo [INF] Changed to extract directory >> %LOG_FILE%\n"
       "cd \"{1}\"\n"
-      "echo [INF] Waiting for Xenia process to exit >> %LOG_FILE%\n"
+      "echo [INF] Waiting for Nexia process to exit >> %LOG_FILE%\n"
       "set ps_stop_instances=powershell -ExecutionPolicy RemoteSigned -Command "
       "\"Get-Process (Get-Item '{2}').Basename | Where-Object Path -eq '{2}' | "
       "ForEach-Object {{ if ($_.Id -eq {7}) {{ Wait-Process -id {7} }} else {{ "
       "Stop-Process -id $_.Id; Wait-Process -id $_.Id }}}}\"\n"
       "call %ps_stop_instances%\n"
-      "echo [INF] Xenia process has exited >> %LOG_FILE%\n"
+      "echo [INF] Nexia process has exited >> %LOG_FILE%\n"
       "echo [INF] Cleaning and creating backup folder >> %LOG_FILE%\n"
       "if exist \"{1}\\{6}\" rd /s /q \"{1}\\{6}\"\n"
       "mkdir     \"{1}\\{6}\"\n"
       "echo [INF] Backing up old executable: {2} >> %LOG_FILE%\n"
       "copy /y \"{2}\" \"{1}\\{6}\\{0}\" >> %LOG_FILE% 2>&1\n"
-      "echo [INF] Extracting Xenia update... >> %LOG_FILE%\n"
+      "echo [INF] Extracting Nexia update... >> %LOG_FILE%\n"
       "echo [INF] Attempting tar extraction of {3} >> %LOG_FILE%\n"
       "tar -xf {3} >> %LOG_FILE% 2>&1\n"
       "if errorlevel 1 (\n"
@@ -792,7 +792,7 @@ bool Updater::UpdateAndRestart(const std::filesystem::path& zip_path) {
       "  if errorlevel 1 (\n"
       "    echo [ERR] Both tar and PowerShell extraction "
       "failed >> %LOG_FILE%\n"
-      "    echo [INF] Relaunching Xenia with update failed flag >> "
+      "    echo [INF] Relaunching Nexia with update failed flag >> "
       "%LOG_FILE%\n"
       "    start \"\" \"{2}\" --updated=false\n"
       "    del \"%~f0\"\n"
@@ -803,7 +803,7 @@ bool Updater::UpdateAndRestart(const std::filesystem::path& zip_path) {
       ") else (\n"
       "  echo [INF] tar extraction succeeded >> %LOG_FILE%\n"
       ")\n"
-      "echo [INF] Starting updated Xenia executable >> %LOG_FILE%\n"
+      "echo [INF] Starting updated Nexia executable >> %LOG_FILE%\n"
       "start \"\" \"{2}\" --updated=true\n"
       "echo [INF] Deleting zip file: {4} >> %LOG_FILE%\n"
       "del \"{4}\" >> %LOG_FILE% 2>&1\n"
@@ -831,14 +831,14 @@ bool Updater::UpdateAndRestart(const std::filesystem::path& zip_path) {
       "LOG_FILE=\"$(dirname \"$(realpath \"$0\")\")/{2}\"\n"
       "BACKUP_DIR=\"$(dirname \"$(realpath \"$0\")\")/{3}\"\n"
       "\n"
-      "echo \"[INF] Starting Xenia update script\" > \"$LOG_FILE\"\n"
+      "echo \"[INF] Starting Nexia update script\" > \"$LOG_FILE\"\n"
       "\n"
       "cd \"$(dirname \"$(realpath \"$0\")\")\" || exit 1\n"
       "\n"
       "# Check if tar is installed before doing anything else\n"
       "if ! command -v tar &> /dev/null; then\n"
       "    echo \"[ERR] tar is not installed\"\n"
-      "    echo \"[INF] Relaunching Xenia with update failed flag\" >> "
+      "    echo \"[INF] Relaunching Nexia with update failed flag\" >> "
       "\"$LOG_FILE\"\n"
       "    \"$EXECUTABLE_PATH\" --updated=false &\n"
       "    rm -- \"$0\"\n"
@@ -852,7 +852,7 @@ bool Updater::UpdateAndRestart(const std::filesystem::path& zip_path) {
       "then\n"
       "  echo \"[ERR] Failed to extract $INNER_PATH from $ARCHIVE_FILE\" >> "
       "\"$LOG_FILE\"\n"
-      "  echo \"[INF] Relaunching Xenia with update failed flag\" >> "
+      "  echo \"[INF] Relaunching Nexia with update failed flag\" >> "
       "\"$LOG_FILE\"\n"
       "  \"$EXECUTABLE_PATH\" --updated=false &\n"
       "  rm -- \"$0\"\n"
@@ -876,7 +876,7 @@ bool Updater::UpdateAndRestart(const std::filesystem::path& zip_path) {
       "rm -rf build\n"
       "\n"
       "# Start updated executable\n"
-      "echo \"[INF] Starting updated Xenia executable\" >> \"$LOG_FILE\"\n"
+      "echo \"[INF] Starting updated Nexia executable\" >> \"$LOG_FILE\"\n"
       "\"$EXECUTABLE_PATH\" --updated=true &\n"
       "\n"
       "# Remove archive and self-delete\n"

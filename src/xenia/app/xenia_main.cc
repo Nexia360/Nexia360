@@ -157,11 +157,11 @@ DEFINE_CVar(launch_flags, 0,
 
 #ifndef XE_PLATFORM_WIN32
 DEFINE_transient_bool(portable, false,
-                      "Specifies if Xenia should run in portable mode.",
+                      "Specifies if Nexia should run in portable mode.",
                       "General");
 #else
 DEFINE_transient_bool(portable, true,
-                      "Specifies if Xenia should run in portable mode.",
+                      "Specifies if Nexia should run in portable mode.",
                       "General");
 #endif
 
@@ -477,8 +477,7 @@ std::unique_ptr<gpu::GraphicsSystem> EmulatorApp::CreateGraphicsSystem() {
         "Also, ensure that you have the latest driver installed for your GPU.\n"
         "\n"
 #endif  // XE_PLATFORM_ANDROID
-        "See https://xenia.jp/faq/ for more information and the system "
-        "requirements.");
+        "See https://github.com/Nexia360/Nexia360 for more information.");
   }
   return gpu_implementation;
 }

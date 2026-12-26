@@ -37,7 +37,7 @@ GamercardFromXUIDUI::GamercardFromXUIDUI(xe::ui::ImGuiDrawer* imgui_drawer,
       const auto friend_info =
           kernel_state()->friends_manager()->GetFriend(profile_->xuid(), xuid);
 
-      presence_.Gamertag("Xenia User");
+      presence_.Gamertag("Nexia User");
       presence_.RichPresence(xe::to_utf16("Unknown"));
 
       if (friend_info.has_value()) {
