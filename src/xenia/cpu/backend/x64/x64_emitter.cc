@@ -1496,6 +1496,7 @@ static const vec128_t xmm_consts[] = {
     vec128i(0x09080B0Au, 0x0D0C0F0Eu, 0xFFFFFFFFu, 0xFFFFFFFFu),
     /* XMMPackSHORT_Min       */ vec128i(0x403F8001u),
     /* XMMPackSHORT_Max       */ vec128i(0x40407FFFu),
+    /* XMMPackSHORT_NaN       */ vec128i(0x403F8000u),
     /* XMMPackSHORT_2         */
     vec128i(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x01000504u),
     /* XMMPackSHORT_4         */
@@ -1509,6 +1510,8 @@ static const vec128_t xmm_consts[] = {
     vec128i(0x403FFE01u, 0x403FFE01u, 0x403FFE01u, 0x40400000u),
     /* XMMPackUINT_2101010_MaxUnpacked */
     vec128i(0x404001FFu, 0x404001FFu, 0x404001FFu, 0x40400003u),
+    /* XMMPackUINT_2101010_NaN */
+    vec128i(0x403FFE00u, 0x403FFE00u, 0x403FFE00u, 0x40400000u),
     /* XMMPackUINT_2101010_MaskUnpacked */
     vec128i(0x3FFu, 0x3FFu, 0x3FFu, 0x3u),
     /* XMMPackUINT_2101010_MaskPacked */
@@ -1519,6 +1522,8 @@ static const vec128_t xmm_consts[] = {
     vec128i(0x40380001u, 0x40380001u, 0x40380001u, 0x40400000u),
     /* XMMPackULONG_4202020_MaxUnpacked */
     vec128i(0x4047FFFFu, 0x4047FFFFu, 0x4047FFFFu, 0x4040000Fu),
+    /* XMMPackULONG_4202020_NaN */
+    vec128i(0x40380000u, 0x40380000u, 0x40380000u, 0x40400000u),
     /* XMMPackULONG_4202020_MaskUnpacked */
     vec128i(0xFFFFFu, 0xFFFFFu, 0xFFFFFu, 0xFu),
     /* XMMPackULONG_4202020_PermuteXZ */
@@ -1588,8 +1593,8 @@ static const vec128_t xmm_consts[] = {
         */
     vec128q(0x7fe000007fe000ULL),
 
-    /* XMMF16PackLCPI0 (bias + round-half-down) */
-    vec128i(0x8000FFF),
+    /* XMMF16PackLCPI0 (exponent bias) */
+    vec128i(0x8000000),
     /*XMMF16PackLCPI2*/
     vec128i(0x47ffe000),
     /*XMMF16PackLCPI3*/
@@ -1616,10 +1621,7 @@ static const vec128_t xmm_consts[] = {
     /*XMMSTVLShuffle*/
     v128_setr_bytes(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
     /* XMMSTVRSwapMask*/
-    vec128b((uint8_t)0x83), /*XMMVSRShlByteshuf*/
-    v128_setr_bytes(13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 0x80),
-    // XMMVSRMask
-    vec128b(1),
+    vec128b((uint8_t)0x83),
     // XMMQuietBit
     vec128i(0x00400000u),
     // XMMDoubleToSingleTruncateMask
@@ -1925,8 +1927,6 @@ void X64Emitter::LoadConstantXmm(Xbyak::Xmm dest, const vec128_t& v) {
       return;
     }
 
-    // TODO(benvanik): see what other common values are.
-    // TODO(benvanik): build constant table - 99% are reused.
     MovMem64(rsp + kStashOffset, v.low);
     MovMem64(rsp + kStashOffset + 8, v.high);
     vmovdqa(dest, ptr[rsp + kStashOffset]);
@@ -1953,8 +1953,6 @@ void X64Emitter::LoadConstantXmm(Xbyak::Xmm dest, float v) {
         return;
       }
     }
-    // TODO(benvanik): see what other common values are.
-    // TODO(benvanik): build constant table - 99% are reused.
     mov(eax, x.i);
     vmovd(dest, eax);
   }
@@ -1980,8 +1978,6 @@ void X64Emitter::LoadConstantXmm(Xbyak::Xmm dest, double v) {
         return;
       }
     }
-    // TODO(benvanik): see what other common values are.
-    // TODO(benvanik): build constant table - 99% are reused.
     mov(rax, x.i);
     vmovq(dest, rax);
   }

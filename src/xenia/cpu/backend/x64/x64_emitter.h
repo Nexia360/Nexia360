@@ -111,6 +111,7 @@ enum XmmConst {
   XMMUnpackFLOAT16_4,
   XMMPackSHORT_Min,
   XMMPackSHORT_Max,
+  XMMPackSHORT_NaN,
   XMMPackSHORT_2,
   XMMPackSHORT_4,
   XMMUnpackSHORT_2,
@@ -118,12 +119,14 @@ enum XmmConst {
   XMMUnpackSHORT_Overflow,
   XMMPackUINT_2101010_MinUnpacked,
   XMMPackUINT_2101010_MaxUnpacked,
+  XMMPackUINT_2101010_NaN,
   XMMPackUINT_2101010_MaskUnpacked,
   XMMPackUINT_2101010_MaskPacked,
   XMMPackUINT_2101010_Shift,
   XMMUnpackUINT_2101010_Overflow,
   XMMPackULONG_4202020_MinUnpacked,
   XMMPackULONG_4202020_MaxUnpacked,
+  XMMPackULONG_4202020_NaN,
   XMMPackULONG_4202020_MaskUnpacked,
   XMMPackULONG_4202020_PermuteXZ,
   XMMPackULONG_4202020_PermuteYW,
@@ -174,8 +177,6 @@ enum XmmConst {
   XMMLVRCmp16,
   XMMSTVLShuffle,
   XMMSTVRSwapMask,  // swapwordmask with bit 7 set
-  XMMVSRShlByteshuf,
-  XMMVSRMask,
   XMMQuietBit,  // 0x00400000
   // Clears the bits of a double below single precision, so converting it to
   // single rounds toward zero
@@ -307,6 +308,10 @@ class X64Emitter : public Xbyak::CodeGenerator {
   Xbyak::Reg64 GetContextReg() const;
   Xbyak::Reg64 GetMembaseReg() const;
   bool CanUseMembaseLow32As0() const { return may_use_membase32_as_zero_reg_; }
+  bool SourceOffsetsPreserveFlags() const {
+    return !(debug_info_flags_ &
+             DebugInfoFlags::kDebugInfoTraceFunctionCoverage);
+  }
   void ReloadMembase();
 
   void nop(size_t length = 1);
