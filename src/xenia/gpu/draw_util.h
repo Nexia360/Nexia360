@@ -511,6 +511,9 @@ void GetScissor(const RegisterFile& XE_RESTRICT regs,
                 bool clamp_to_surface_pitch = true,
                 bool window_offset_in_edram = false);
 
+inline constexpr uint32_t kAsyncPipelineWaitMaxPitchTiles = 2;
+bool IsAsyncPipelineWaitNeededForDraw(const RegisterFile& XE_RESTRICT regs);
+
 // Returns the window offset in 32bpp tiles, doubled for 64bpp color, when it
 // can be moved into the render target bases. The vertices and scissor can then
 // use window offset 0, with PsParamGen getting the original offset back in the

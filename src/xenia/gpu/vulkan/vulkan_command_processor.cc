@@ -9,8 +9,10 @@
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
@@ -2795,6 +2797,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       return false;
     }
   }
+
+  if (pipeline->is_placeholder.load(std::memory_order_acquire) &&
+      ((pixel_shader && pixel_shader->memexport_eM_written() != 0) ||
+       draw_util::IsAsyncPipelineWaitNeededForDraw(regs))) {
+    do {
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    } while (pipeline->is_placeholder.load(std::memory_order_acquire));
+  }
+
   // If async mode is active, this may be a placeholder pipeline. The real
   // pipeline will be swapped in by the creation thread when ready.
   // We re-load the handle to pick up any swap that may have happened.
@@ -2970,14 +2981,23 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   // references, allowing us to check the current register values at draw time.
   const Shader::ConstantRegisterMap& constant_map_vertex =
       vertex_shader->constant_register_map();
+  uint32_t vfetch_bitmap[std::extent_v<
+      decltype(Shader::ConstantRegisterMap::vertex_fetch_bitmap)>];
+  for (uint32_t i = 0; i < xe::countof(vfetch_bitmap); ++i) {
+    vfetch_bitmap[i] = constant_map_vertex.vertex_fetch_bitmap[i];
+
+    if (pixel_shader) {
+      vfetch_bitmap[i] |=
+          pixel_shader->constant_register_map().vertex_fetch_bitmap[i];
+    }
+  }
+
   {
     uint32_t vfetch_addresses[96];
     uint32_t vfetch_sizes[96];
     uint32_t vfetch_current_queued = 0;
-    for (uint32_t i = 0;
-         i < xe::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
-      uint32_t vfetch_bits_remaining =
-          constant_map_vertex.vertex_fetch_bitmap[i];
+    for (uint32_t i = 0; i < xe::countof(vfetch_bitmap); ++i) {
+      uint32_t vfetch_bits_remaining = vfetch_bitmap[i];
       uint32_t j;
       while (xe::bit_scan_forward(vfetch_bits_remaining, &j)) {
         vfetch_bits_remaining = xe::clear_lowest_bit(vfetch_bits_remaining);
@@ -3533,6 +3553,7 @@ void VulkanCommandProcessor::RegisterResolveContract(uint32_t guest_base,
   }
 
   shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+  SubmitBarriers(true);
   VkBuffer shared_memory_buffer = shared_memory_->buffer();
   contract.valid_runs.clear();
   shared_memory_->ForEachGpuWrittenRange(

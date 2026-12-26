@@ -9,7 +9,9 @@
 
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
 #include <bit>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <unordered_map>
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
@@ -2923,6 +2925,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   }
 
   if (cvars::async_shader_compilation) {
+    if (pipeline_cache_->IsPipelineCreationPendingByHandle(pipeline_handle) &&
+        (memexport_used || draw_util::IsAsyncPipelineWaitNeededForDraw(regs))) {
+      do {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      } while (
+          pipeline_cache_->IsPipelineCreationPendingByHandle(pipeline_handle));
+    }
+
     if (zpd_hybrid &&
         pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
       zpd_hybrid = false;
@@ -3182,14 +3192,23 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // validity is tracked.
   const Shader::ConstantRegisterMap& constant_map_vertex =
       vertex_shader->constant_register_map();
+  uint32_t vfetch_bitmap[std::extent_v<
+      decltype(Shader::ConstantRegisterMap::vertex_fetch_bitmap)>];
+  for (uint32_t i = 0; i < xe::countof(vfetch_bitmap); ++i) {
+    vfetch_bitmap[i] = constant_map_vertex.vertex_fetch_bitmap[i];
+
+    if (pixel_shader) {
+      vfetch_bitmap[i] |=
+          pixel_shader->constant_register_map().vertex_fetch_bitmap[i];
+    }
+  }
+
   {
     uint32_t vfetch_addresses[96];
     uint32_t vfetch_sizes[96];
     uint32_t vfetch_current_queued = 0;
-    for (uint32_t i = 0;
-         i < xe::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
-      uint32_t vfetch_bits_remaining =
-          constant_map_vertex.vertex_fetch_bitmap[i];
+    for (uint32_t i = 0; i < xe::countof(vfetch_bitmap); ++i) {
+      uint32_t vfetch_bits_remaining = vfetch_bitmap[i];
       uint32_t j;
       while (xe::bit_scan_forward(vfetch_bits_remaining, &j)) {
         vfetch_bits_remaining = xe::clear_lowest_bit(vfetch_bits_remaining);
