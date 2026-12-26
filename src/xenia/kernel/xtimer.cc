@@ -10,6 +10,8 @@
 #include "xenia/kernel/xtimer.h"
 
 #include "xenia/base/logging.h"
+#include "xenia/cpu/thread_state.h"
+#include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/xthread.h"
 
 namespace xe {
@@ -51,8 +53,9 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
     auto after = xe::chrono::hundrednanoseconds(-due_time);
     due_tp = date::clock_cast<WinSystemClock>(XSystemClock::now() + after);
   } else {
-    due_tp = date::clock_cast<WinSystemClock>(
-        XSystemClock::from_file_time(due_time));
+    auto due = XSystemClock::from_file_time(due_time);
+    due_tp =
+        date::clock_cast<WinSystemClock>(std::max(due, XSystemClock::now()));
   }
 
   // Stash routine for callback.
@@ -63,11 +66,13 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
   // This callback will only be issued when the timer is fired.
   // Capture values by value to avoid racing with a future SetTimer() call.
   std::function<void()> callback = nullptr;
-  if (callback_routine_) {
-    auto cb_thread = callback_thread_;
+  if (callback_routine_ && callback_thread_) {
+    auto cb_thread = retain_object(callback_thread_);
     auto cb_routine = callback_routine_;
     auto cb_routine_arg = callback_routine_arg_;
-    callback = [cb_thread, cb_routine, cb_routine_arg]() {
+    auto cb_kernel_state = kernel_state();
+
+    callback = [cb_kernel_state, cb_thread, cb_routine, cb_routine_arg]() {
       // Queue APC to call back routine with (arg, low, high).
       // It'll be executed on the thread that requested the timer.
       uint64_t time = xe::Clock::QueryGuestSystemTime();
@@ -76,7 +81,22 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
       XELOGI(
           "XTimer enqueuing timer callback to {:08X}({:08X}, {:08X}, {:08X})",
           cb_routine, cb_routine_arg, time_low, time_high);
-      cb_thread->EnqueueApc(cb_routine, cb_routine_arg, time_low, time_high);
+
+      auto enqueue = [cb_thread, cb_routine, cb_routine_arg, time_low,
+                      time_high]() {
+        if (!cb_thread->is_running() ||
+            cb_thread->guest_object<X_KTHREAD>()->terminated) {
+          return;
+        }
+
+        cb_thread->EnqueueApc(cb_routine, cb_routine_arg, time_low, time_high);
+      };
+
+      if (cpu::ThreadState::Get()) {
+        enqueue();
+      } else {
+        cb_kernel_state->QueueDispatch(std::move(enqueue));
+      }
     };
   }
 

@@ -12,7 +12,10 @@
 
 #include <mutex>
 #include <string>
+#include <string_view>
 
+#include "xenia/base/string.h"
+#include "xenia/base/utf8.h"
 #include "xenia/kernel/xiocompletion.h"
 #include "xenia/vfs/device.h"
 #include "xenia/vfs/entry.h"
@@ -71,6 +74,16 @@ class X_FILE_DIRECTORY_INFORMATION {
     } while (right->next_entry_offset != 0);
   }
 };
+
+static std::string_view StripDosDevicesPrefix(std::string_view path) {
+  for (const std::string_view prefix : {"\\??\\", "\\System??\\"}) {
+    if (path.size() >= prefix.size() &&
+        !xe_strncasecmp(path.data(), prefix.data(), prefix.size())) {
+      return path.substr(prefix.size());
+    }
+  }
+  return path;
+}
 
 static bool IsValidPath(const std::string_view s, bool is_pattern) {
   // TODO(gibbed): validate path components individually
@@ -165,6 +178,10 @@ class XFile : public XObject {
   X_STATUS Write(uint32_t buffer_guess_address, uint32_t buffer_length,
                  uint64_t byte_offset, uint32_t* out_bytes_written,
                  uint32_t apc_context, bool* out_pending = nullptr);
+
+  X_STATUS WriteGather(uint32_t segments_guest_address, uint32_t length,
+                       uint64_t byte_offset, uint32_t* out_bytes_written,
+                       uint32_t apc_context);
 
   X_STATUS SetLength(size_t length);
   X_STATUS Rename(const std::filesystem::path file_path);

@@ -318,6 +318,14 @@ bool VirtualFileSystem::DeletePath(const std::string_view path) {
     // Can't delete root.
     return false;
   }
+
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+
+  if (entry->open_file_count()) {
+    entry->SetForDeletion(true);
+    return true;
+  }
+
   return parent->Delete(entry);
 }
 
@@ -377,7 +385,8 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
     parent_entry = !root_entry ? ResolvePath(base_path)
                                : root_entry->ResolvePath(base_path);
     if (!parent_entry) {
-      if (!overlay_directory) {
+      entry = !root_entry ? ResolvePath(path) : nullptr;
+      if (!entry && !overlay_directory) {
         *out_action = FileAction::kDoesNotExist;
         return X_STATUS_OBJECT_PATH_NOT_FOUND;
       }

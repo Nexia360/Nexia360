@@ -199,7 +199,7 @@ dword_result_t XamInputGetKeystrokeEx_entry(
     // A title that IS the UI (the flash system titles run as titles here) gets
     // its input swallowed by this gate, which looks exactly like a lock-up.
     XELOGW("XamInputGetKeystrokeEx: withheld - a XAM dialog is up");
-    return X_ERROR_SUCCESS;
+    return X_ERROR_EMPTY;
   }
 
   uint32_t user_index = *user_index_ptr;

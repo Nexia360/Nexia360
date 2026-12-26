@@ -1210,6 +1210,8 @@ X_RESULT ContentManager::DeleteContent(const uint64_t xuid,
   if (removed == 0) {
     return X_ERROR_FILE_NOT_FOUND;
   }
+
+  std::filesystem::remove(ComputeHeaderPath(package_path), ec);
   return X_ERROR_SUCCESS;
 }
 

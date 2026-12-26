@@ -58,9 +58,11 @@ XObject::~XObject() {
     // Only while the block is still ours: if the sweep took it, the header
     // read here is the new owner's data, not our type record.
     if (memory()->SystemHeapSerial(ptr) == native_block_serial_) {
-      if (header->object_type_ptr) {
-        memory()->SystemHeapFreeOwned(header->object_type_ptr,
-                                      native_type_serial_);
+      const uint32_t type_ptr = header->object_type_ptr;
+      const uint32_t globals = kernel_state_->GetKernelGuestGlobals();
+      if (type_ptr && (type_ptr < globals ||
+                       type_ptr >= globals + sizeof(KernelGuestGlobals))) {
+        memory()->SystemHeapFreeOwned(type_ptr, native_type_serial_);
       }
       memory()->SystemHeapFreeOwned(ptr, native_block_serial_);
     }
@@ -225,6 +227,14 @@ uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
   }
 }
 
+std::optional<int64_t> XObject::MsToTimeoutTicks(uint32_t milliseconds) {
+  if (milliseconds == UINT32_MAX) {
+    return std::nullopt;
+  }
+
+  return int64_t(-10000) * milliseconds;
+}
+
 X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
                        uint32_t alertable, uint64_t* opt_timeout) {
   auto wait_handle = GetWaitHandle();
@@ -241,17 +251,24 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
   // An infinite wait is broken into slices so a thread blocked here still
   // notices a teardown exit request; it is otherwise unreachable, because it
   // never re-enters the kernel to hit the shim check.
-  xe::threading::WaitResult result;
-  if (timeout_ms == std::chrono::milliseconds::max()) {
-    constexpr auto kSlice = std::chrono::milliseconds(50);
-    do {
-      XThread::CheckExitRequest();
-      result =
-          xe::threading::Wait(wait_handle, alertable ? true : false, kSlice);
-    } while (result == xe::threading::WaitResult::kTimeout);
-  } else {
+  auto result = xe::threading::WaitResult::kTimeout;
+  if (alertable) {
     result =
-        xe::threading::Wait(wait_handle, alertable ? true : false, timeout_ms);
+        xe::threading::Wait(wait_handle, false, std::chrono::milliseconds(0));
+  }
+  if (result != xe::threading::WaitResult::kSuccess &&
+      result != xe::threading::WaitResult::kAbandoned) {
+    if (timeout_ms == std::chrono::milliseconds::max()) {
+      constexpr auto kSlice = std::chrono::milliseconds(50);
+      do {
+        XThread::CheckExitRequest();
+        result =
+            xe::threading::Wait(wait_handle, alertable ? true : false, kSlice);
+      } while (result == xe::threading::WaitResult::kTimeout);
+    } else {
+      result = xe::threading::Wait(wait_handle, alertable ? true : false,
+                                   timeout_ms);
+    }
   }
 
   switch (result) {
@@ -270,8 +287,10 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
     case xe::threading::WaitResult::kTimeout:
       xe::threading::MaybeYield();
       return X_STATUS_TIMEOUT;
-    default:
     case xe::threading::WaitResult::kAbandoned:
+      WaitCallback();
+      return X_STATUS_ABANDONED_WAIT_0;
+    default:
     case xe::threading::WaitResult::kFailed:
       return X_STATUS_ABANDONED_WAIT_0;
   }
@@ -285,9 +304,20 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
                         TimeoutTicksToMs(*opt_timeout)))
                   : std::chrono::milliseconds::max();
 
-  auto result = xe::threading::SignalAndWait(
-      signal_object->GetWaitHandle(), wait_object->GetWaitHandle(),
-      alertable ? true : false, timeout_ms);
+  xe::threading::WaitResult result;
+  if (alertable) {
+    result = xe::threading::SignalAndWait(signal_object->GetWaitHandle(),
+                                          wait_object->GetWaitHandle(), false,
+                                          std::chrono::milliseconds(0));
+    if (result == xe::threading::WaitResult::kTimeout) {
+      result =
+          xe::threading::Wait(wait_object->GetWaitHandle(), true, timeout_ms);
+    }
+  } else {
+    result = xe::threading::SignalAndWait(signal_object->GetWaitHandle(),
+                                          wait_object->GetWaitHandle(), false,
+                                          timeout_ms);
+  }
 
   switch (result) {
     case xe::threading::WaitResult::kSuccess:
@@ -305,8 +335,10 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
     case xe::threading::WaitResult::kTimeout:
       xe::threading::MaybeYield();
       return X_STATUS_TIMEOUT;
-    default:
     case xe::threading::WaitResult::kAbandoned:
+      wait_object->WaitCallback();
+      return X_STATUS_ABANDONED_WAIT_0;
+    default:
     case xe::threading::WaitResult::kFailed:
       return X_STATUS_ABANDONED_WAIT_0;
   }
@@ -334,13 +366,21 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
   const bool infinite = timeout_ms == std::chrono::milliseconds::max();
   constexpr auto kSlice = std::chrono::milliseconds(50);
   if (wait_type) {
-    std::pair<xe::threading::WaitResult, size_t> result;
-    do {
-      XThread::CheckExitRequest();
-      result =
-          xe::threading::WaitAny(wait_handles, count, alertable ? true : false,
-                                 infinite ? kSlice : timeout_ms);
-    } while (infinite && result.first == xe::threading::WaitResult::kTimeout);
+    std::pair<xe::threading::WaitResult, size_t> result(
+        xe::threading::WaitResult::kTimeout, 0);
+    if (alertable) {
+      result = xe::threading::WaitAny(wait_handles, count, false,
+                                      std::chrono::milliseconds(0));
+    }
+    if (result.first != xe::threading::WaitResult::kSuccess &&
+        result.first != xe::threading::WaitResult::kAbandoned) {
+      do {
+        XThread::CheckExitRequest();
+        result = xe::threading::WaitAny(wait_handles, count,
+                                        alertable ? true : false,
+                                        infinite ? kSlice : timeout_ms);
+      } while (infinite && result.first == xe::threading::WaitResult::kTimeout);
+    }
     switch (result.first) {
       case xe::threading::WaitResult::kSuccess:
         objects[result.second]->WaitCallback();
@@ -355,6 +395,7 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
         status = X_STATUS_TIMEOUT;
         break;
       case xe::threading::WaitResult::kAbandoned:
+        objects[result.second]->WaitCallback();
         status = X_STATUS(X_STATUS_ABANDONED_WAIT_0 + result.second);
         break;
       default:
@@ -363,13 +404,20 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
         break;
     }
   } else {
-    xe::threading::WaitResult result;
-    do {
-      XThread::CheckExitRequest();
-      result =
-          xe::threading::WaitAll(wait_handles, count, alertable ? true : false,
-                                 infinite ? kSlice : timeout_ms);
-    } while (infinite && result == xe::threading::WaitResult::kTimeout);
+    auto result = xe::threading::WaitResult::kTimeout;
+    if (alertable) {
+      result = xe::threading::WaitAll(wait_handles, count, false,
+                                      std::chrono::milliseconds(0));
+    }
+    if (result != xe::threading::WaitResult::kSuccess &&
+        result != xe::threading::WaitResult::kAbandoned) {
+      do {
+        XThread::CheckExitRequest();
+        result = xe::threading::WaitAll(wait_handles, count,
+                                        alertable ? true : false,
+                                        infinite ? kSlice : timeout_ms);
+      } while (infinite && result == xe::threading::WaitResult::kTimeout);
+    }
     switch (result) {
       case xe::threading::WaitResult::kSuccess:
         for (uint32_t i = 0; i < count; i++) {
@@ -388,8 +436,13 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
         xe::threading::MaybeYield();
         status = X_STATUS_TIMEOUT;
         break;
-      default:
       case xe::threading::WaitResult::kAbandoned:
+        for (uint32_t i = 0; i < count; i++) {
+          objects[i]->WaitCallback();
+        }
+        status = X_STATUS_ABANDONED_WAIT_0;
+        break;
+      default:
       case xe::threading::WaitResult::kFailed:
         status = X_STATUS_ABANDONED_WAIT_0;
         break;
@@ -426,8 +479,13 @@ uint8_t* XObject::CreateNative(uint32_t size) {
 
   auto header = memory()->TranslateVirtual<X_OBJECT_HEADER*>(mem);
 
-  auto object_type = memory()->SystemHeapAlloc(sizeof(X_OBJECT_TYPE));
-  if (object_type) {
+  auto& object_types =
+      kernel_state_->host_object_type_enum_to_guest_object_type_ptr_;
+  auto exported_type = object_types.find(type_);
+  if (exported_type != object_types.end()) {
+    header->object_type_ptr = exported_type->second;
+  } else if (auto object_type =
+                 memory()->SystemHeapAlloc(sizeof(X_OBJECT_TYPE))) {
     native_type_serial_ = memory()->SystemHeapSerial(object_type);
     // Set it up in the header.
     // Some kernel method is accessing this struct and dereferencing a member

@@ -55,10 +55,46 @@ static void RequestWin32HighResolutionTimer() {
     return;
   }
 
+  {
+    HMODULE kernel32_module = GetModuleHandleW(L"kernel32.dll");
+
+    // clang-format off
+    BOOL (WINAPI* set_process_information)(
+        HANDLE hProcess, PROCESS_INFORMATION_CLASS ProcessInformationClass,
+        LPVOID ProcessInformation, DWORD ProcessInformationSize) = nullptr;
+    // clang-format on
+
+    if (kernel32_module) {
+      set_process_information =
+          reinterpret_cast<decltype(set_process_information)>(
+              GetProcAddress(kernel32_module, "SetProcessInformation"));
+    }
+
+    if (set_process_information) {
+      constexpr ULONG kIgnoreTimerResolution = 0x4;
+
+      PROCESS_POWER_THROTTLING_STATE throttling_state = {};
+      throttling_state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+      throttling_state.ControlMask = kIgnoreTimerResolution;
+      throttling_state.StateMask = 0;
+
+      if (!set_process_information(GetCurrentProcess(), ProcessPowerThrottling,
+                                   &throttling_state,
+                                   sizeof(throttling_state))) {
+        XELOGW(
+            "Failed to opt out of timer resolution throttling (error {}); "
+            "guest timers may run slow while the window is not visible",
+            GetLastError());
+      }
+    }
+  }
+
   ULONG minimum_resolution, maximum_resolution, current_resolution;
   nt_query_timer_resolution(&minimum_resolution, &maximum_resolution,
                             &current_resolution);
   nt_set_timer_resolution(maximum_resolution, true, &current_resolution);
+
+  XELOGI("Host timer resolution set to {} x 100 ns", current_resolution);
 }
 
 static void RequestWin32MMCSS() {

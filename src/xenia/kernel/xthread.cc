@@ -97,7 +97,7 @@ XThread::~XThread() {
   if (thread_state_) {
     delete thread_state_;
   }
-  kernel_state()->memory()->SystemHeapFreeOwned(tls_static_address_,
+  kernel_state()->memory()->SystemHeapFreeOwned(tls_dynamic_address_,
                                                 tls_serial_);
   if (pcr_address_) {
     XELOGI("XThread{:08X} ({:X}) destroyed, freeing PCR {:08X}", handle(),
@@ -223,7 +223,7 @@ void XThread::InitializeGuestObject() {
   guest_thread->stack_limit = (this->stack_limit_);
   guest_thread->stack_kernel = (this->stack_base_ - 240);
   guest_thread->tls_address = (this->tls_dynamic_address_);
-  guest_thread->thread_state = KTHREAD_STATE_INITIALIZED;
+  guest_thread->thread_state = KTHREAD_STATE_READY;
   uint32_t process_info_block_address =
       creation_params_.guest_process ? creation_params_.guest_process
                                      : this->kernel_state_->GetTitleProcess();
@@ -371,16 +371,16 @@ X_STATUS XThread::Create() {
   // will directly access those through 0(r13).
   uint32_t tls_slot_size = tls_slots * 4;
   tls_total_size_ = tls_slot_size + tls_extended_size;
-  tls_static_address_ = memory()->SystemHeapAlloc(tls_total_size_);
-  tls_serial_ = memory()->SystemHeapSerial(tls_static_address_);
-  tls_dynamic_address_ = tls_static_address_ + tls_extended_size;
-  if (!tls_static_address_) {
+  tls_dynamic_address_ = memory()->SystemHeapAlloc(tls_total_size_);
+  tls_serial_ = memory()->SystemHeapSerial(tls_dynamic_address_);
+  if (!tls_dynamic_address_) {
     XELOGW("Unable to allocate thread local storage block");
     return X_STATUS_NO_MEMORY;
   }
+  tls_static_address_ = tls_dynamic_address_ + tls_slot_size;
 
   // Zero all of TLS.
-  memory()->Fill(tls_static_address_, tls_total_size_, 0);
+  memory()->Fill(tls_dynamic_address_, tls_total_size_, 0);
   if (tls_extended_size) {
     // If game has extended data, copy in the default values.
     assert_not_zero(tls_header->raw_data_address);
@@ -519,11 +519,14 @@ X_STATUS XThread::Exit(int exit_code) {
   auto kthread = guest_object<X_KTHREAD>();
   auto cpu_context = thread_state_->context();
   kthread->terminated = 1;
+  kthread->may_queue_apcs = 0;
 
   // TODO(benvanik): dispatch events? waiters? etc?
   RundownAPCs();
 
   // Set exit code.
+  kthread->thread_state = KTHREAD_STATE_TERMINATED;
+  kthread->exit_time = Clock::QueryGuestSystemTime();
   kthread->header.signal_state = 1;
   kthread->exit_status = exit_code;
 
@@ -564,6 +567,10 @@ X_STATUS XThread::Terminate(int exit_code) {
 
   // Set exit code.
   X_KTHREAD* thread = guest_object<X_KTHREAD>();
+  thread->terminated = 1;
+  thread->may_queue_apcs = 0;
+  thread->thread_state = KTHREAD_STATE_TERMINATED;
+  thread->exit_time = Clock::QueryGuestSystemTime();
   thread->header.signal_state = 1;
   thread->exit_status = exit_code;
 
@@ -607,7 +614,7 @@ void XThread::CheckExitRequest() {
 void XThread::PinGuestBlocks() {
   auto* memory = kernel_state()->memory();
   memory->PinSystemHeapBlock(pcr_address_);
-  memory->PinSystemHeapBlock(tls_static_address_);
+  memory->PinSystemHeapBlock(tls_dynamic_address_);
   // The KTHREAD too, and it is NOT at guest_object(): CreateNative allocates
   // one block holding an X_OBJECT_HEADER followed by the object, and hands
   // back the address of the object. Missing this is what let a live thread's
@@ -633,8 +640,9 @@ void XThread::Abandon() {
   // The thread will not run again, so its guest blocks can go now - the
   // destructor may never run.
   auto* memory = kernel_state()->memory();
-  if (tls_static_address_) {
-    memory->SystemHeapFreeOwned(tls_static_address_, tls_serial_);
+  if (tls_dynamic_address_) {
+    memory->SystemHeapFreeOwned(tls_dynamic_address_, tls_serial_);
+    tls_dynamic_address_ = 0;
     tls_static_address_ = 0;
   }
   if (pcr_address_) {
@@ -653,6 +661,7 @@ void XThread::Execute() {
               thread_id_, handle(), thread_name_, thread_->system_id());
   // Let the kernel know we are starting.
   kernel_state()->OnThreadExecute(this);
+  guest_object<X_KTHREAD>()->thread_state = KTHREAD_STATE_RUNNING;
 
   // TEMPORARY: --guest_write_watch logs every write to one guest address.
   // Debug registers are per-thread, so each guest thread arms itself here.
@@ -977,22 +986,26 @@ void XThread::SetActiveCpu(uint8_t cpu_index) {
   }
 }
 
+uint32_t XThread::TLSSlotAddress(uint32_t slot) const {
+  return tls_static_address_ - (slot + 1) * 4;
+}
+
 bool XThread::GetTLSValue(uint32_t slot, uint32_t* value_out) {
-  if (slot * 4 > tls_total_size_) {
+  if (slot >= (tls_static_address_ - tls_dynamic_address_) / 4) {
     return false;
   }
 
-  auto mem = memory()->TranslateVirtual(tls_dynamic_address_ + slot * 4);
+  auto mem = memory()->TranslateVirtual(TLSSlotAddress(slot));
   *value_out = xe::load_and_swap<uint32_t>(mem);
   return true;
 }
 
 bool XThread::SetTLSValue(uint32_t slot, uint32_t value) {
-  if (slot * 4 >= tls_total_size_) {
+  if (slot >= (tls_static_address_ - tls_dynamic_address_) / 4) {
     return false;
   }
 
-  auto mem = memory()->TranslateVirtual(tls_dynamic_address_ + slot * 4);
+  auto mem = memory()->TranslateVirtual(TLSSlotAddress(slot));
   xe::store_and_swap<uint32_t>(mem, value);
   return true;
 }
@@ -1106,23 +1119,22 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
     return X_STATUS_SUCCESS;
   }
 
-  uint8_t previous_suspend_count =
-      reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count)
-          ->fetch_add(1);
+  auto suspend_count =
+      reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count);
+  uint8_t previous_suspend_count = suspend_count->load();
+  do {
+    if (previous_suspend_count >= kMaxSuspendCount) {
+      return X_STATUS_SUSPEND_COUNT_EXCEEDED;
+    }
+  } while (!suspend_count->compare_exchange_weak(previous_suspend_count,
+                                                 previous_suspend_count + 1));
+
   if (out_suspend_count) {
     *out_suspend_count = previous_suspend_count;
   }
+
   // If we are suspending ourselves, we can't hold the lock.
   uint32_t unused_host_suspend_count = 0;
-
-  // Only reachable if the count wrapped past 255, which it can no longer do
-  // now that Resume clamps at zero. Left as a guard rather than a silent
-  // overflow, because skipping the host suspend here is what stranded a
-  // self-suspending guest thread with nothing to wake it.
-  if (guest_thread->suspend_count == 0) {
-    XELOGE("XThread::Suspend({:08X}): suspend count overflowed", handle());
-    return X_STATUS_SUCCESS;
-  }
 
   auto* caller = XThread::GetCurrentThread();
   XELOGD("XThread{:08X} ({:X}) SUSPENDED by {:08X}, guest count now {}",
@@ -1158,10 +1170,9 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
   int64_t timeout_ticks = interval;
   uint32_t timeout_ms;
   if (timeout_ticks > 0) {
-    // Absolute time, based on January 1, 1601.
-    // TODO(benvanik): convert time to relative time.
-    assert_always();
-    timeout_ms = 0;
+    uint64_t now = Clock::QueryGuestSystemTime();
+    uint64_t due = static_cast<uint64_t>(timeout_ticks);
+    timeout_ms = due > now ? uint32_t((due - now) / 10000) : 0;
   } else if (timeout_ticks < 0) {
     // Relative time.
     timeout_ms = uint32_t(-timeout_ticks / 10000);  // Ticks -> MS
@@ -1332,7 +1343,7 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
   thread->tls_total_size_ = state.tls_total_size;
   thread->pcr_address_ = state.pcr_address;
   thread->tls_serial_ =
-      kernel_state->memory()->SystemHeapSerial(thread->tls_static_address_);
+      kernel_state->memory()->SystemHeapSerial(thread->tls_dynamic_address_);
   thread->pcr_serial_ =
       kernel_state->memory()->SystemHeapSerial(thread->pcr_address_);
   thread->stack_base_ = state.stack_base;

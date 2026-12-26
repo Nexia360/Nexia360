@@ -90,7 +90,7 @@ struct XAPC {
   // KAPC is 0x28(40) bytes? (what's passed to ExAllocatePoolWithTag)
   // This is 4b shorter than NT - looks like the reserved dword at +4 is gone.
   // NOTE: stored in guest memory.
-  uint16_t type;                     // +0
+  xe::be<uint16_t> type;             // +0
   uint8_t apc_mode;                  // +2
   uint8_t enqueued;                  // +3
   xe::be<uint32_t> thread_ptr;       // +4
@@ -299,7 +299,7 @@ struct X_KTHREAD {
   uint8_t wait_reason;                            // 0xA7
   TypedGuestPointer<X_KWAIT_BLOCK> wait_blocks;   // 0xA8
   uint8_t unk_AC[4];                              // 0xAC
-  int32_t apc_disable_count;                      // 0xB0
+  xe::be<int32_t> apc_disable_count;              // 0xB0
   xe::be<int32_t> quantum;                        // 0xB4
   uint8_t saturation_increment;                   // 0xB8
   uint8_t base_priority;                          // 0xB9
@@ -396,6 +396,8 @@ class XThread : public XObject, public cpu::Thread {
   static constexpr uint32_t kStackAddressRangeEnd = 0x7F000000;
 
   static constexpr uint32_t kThreadKernelStackSize = 0xF0;
+
+  static constexpr uint8_t kMaxSuspendCount = 0x7F;
 
   struct CreationParams {
     uint32_t stack_size;
@@ -496,6 +498,7 @@ class XThread : public XObject, public cpu::Thread {
   uint8_t active_cpu() const;
   void SetActiveCpu(uint8_t cpu_index);
 
+  uint32_t TLSSlotAddress(uint32_t slot) const;
   bool GetTLSValue(uint32_t slot, uint32_t* value_out);
   bool SetTLSValue(uint32_t slot, uint32_t value);
 

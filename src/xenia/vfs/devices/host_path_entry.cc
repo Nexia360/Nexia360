@@ -42,7 +42,7 @@ HostPathEntry* HostPathEntry::Create(Device* device, Entry* parent,
   if (file_info.type == xe::filesystem::FileInfo::Type::kDirectory) {
     entry->attributes_ = kFileAttributeDirectory;
   } else {
-    entry->attributes_ = kFileAttributeNormal;
+    entry->attributes_ = 0;
     if (device->is_read_only()) {
       entry->attributes_ |= kFileAttributeReadOnly;
     }
@@ -156,11 +156,21 @@ void HostPathEntry::update() {
   }
 }
 
+bool HostPathEntry::is_empty_folder() const {
+  std::error_code error;
+  const bool empty = std::filesystem::is_empty(host_path_, error);
+  return error ? Entry::is_empty_folder() : empty;
+}
+
 bool HostPathEntry::SetAttributes(uint64_t attributes) {
   if (device_->is_read_only()) {
     return false;
   }
-  return xe::filesystem::SetAttributes(host_path_, attributes);
+
+  attributes_ = (attributes_ & kFileAttributeDirectory) |
+                static_cast<uint32_t>(attributes);
+
+  return true;
 }
 
 bool HostPathEntry::SetCreateTimestamp(uint64_t timestamp) {
@@ -170,8 +180,7 @@ bool HostPathEntry::SetCreateTimestamp(uint64_t timestamp) {
         __FUNCTION__, name_, timestamp);
     return false;
   }
-  XELOGI("{} - Tried to change creation timestamp for file: {} to: {}",
-         __FUNCTION__, name_, timestamp);
+  create_timestamp_ = timestamp;
   return true;
 }
 
@@ -182,8 +191,7 @@ bool HostPathEntry::SetAccessTimestamp(uint64_t timestamp) {
         __FUNCTION__, name_, timestamp);
     return false;
   }
-  XELOGI("{} - Tried to change access timestamp for file: {} to: {}",
-         __FUNCTION__, name_, timestamp);
+  access_timestamp_ = timestamp;
   return true;
 }
 
@@ -193,8 +201,7 @@ bool HostPathEntry::SetWriteTimestamp(uint64_t timestamp) {
            __FUNCTION__, name_, timestamp);
     return false;
   }
-  XELOGI("{} - Tried to change write timestamp for file: {} to: {}",
-         __FUNCTION__, name_, timestamp);
+  write_timestamp_ = timestamp;
   return true;
 }
 
