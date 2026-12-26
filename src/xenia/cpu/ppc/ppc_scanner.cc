@@ -34,8 +34,20 @@ PPCScanner::PPCScanner(PPCFrontend* frontend) : frontend_(frontend) {}
 PPCScanner::~PPCScanner() {}
 
 bool PPCScanner::IsRestGprLr(uint32_t address) {
-  auto function = frontend_->processor()->QueryFunction(address);
-  return function && function->behavior() == Function::Behavior::kEpilogReturn;
+  auto module = frontend_->processor()->LookupModule(address);
+
+  if (!module) {
+    return false;
+  }
+
+  auto symbol = module->LookupSymbol(address, false);
+
+  if (!symbol || symbol->type() != Symbol::Type::kFunction) {
+    return false;
+  }
+
+  return static_cast<Function*>(symbol)->behavior() ==
+         Function::Behavior::kEpilogReturn;
 }
 
 bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
