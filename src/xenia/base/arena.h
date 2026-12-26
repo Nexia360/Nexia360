@@ -2,7 +2,7 @@
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
  ******************************************************************************
- * Copyright 2021 Ben Vanik. All rights reserved.                             *
+ * Copyright 2026 Xenia Canary. All rights reserved.                          *
  * Released under the BSD license - see LICENSE in the root for more details. *
  ******************************************************************************
  */
@@ -22,7 +22,9 @@ using namespace xe::literals;
 
 class Arena {
  public:
-  explicit Arena(size_t chunk_size = 8_MiB);
+  explicit Arena(size_t initial_chunk_size = 64_KiB,
+                 size_t max_chunk_size = 8_MiB,
+                 size_t max_retained_size = 16_MiB);
   ~Arena();
 
   void Reset();
@@ -60,7 +62,9 @@ class Arena {
   size_t CalculateSize();
   void CloneContents(void* buffer, size_t buffer_length);
 
-  size_t chunk_size_;
+  size_t initial_chunk_size_;
+  size_t max_chunk_size_;
+  size_t max_retained_size_;
   Chunk* head_chunk_;
   Chunk* active_chunk_;
 };

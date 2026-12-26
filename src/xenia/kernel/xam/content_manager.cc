@@ -490,7 +490,8 @@ std::filesystem::path ContentManager::ResolvePackagePath(
            fmt::format("{:016X}", used_xuid) / fmt::format("{:08X}", title_id) /
            fmt::format("{:08X}",
                        static_cast<uint32_t>(data.content_type.get())) /
-           xe::to_path(xe::string_util::trim(data.file_name()));
+           xe::to_path(
+               xe::ensure_utf8(xe::string_util::trim(data.file_name())));
   }
 
   // Content path:
@@ -507,7 +508,8 @@ std::filesystem::path ContentManager::ResolvePackagePath(
       used_xuid = 0;
     }
 
-    const std::string final_name = xe::string_util::trim(data.file_name());
+    const std::string final_name =
+        xe::ensure_utf8(xe::string_util::trim(data.file_name()));
 
     // One decision for the slot. A directory package derives its .header path
     // from this one (ComputeHeaderPath), so content and its header can never
@@ -1196,11 +1198,19 @@ X_RESULT ContentManager::DeleteContent(const uint64_t xuid,
   XELOGE("[vfs-delete] DeleteContent xuid {:016X} type {:08X} -> {}", xuid,
          static_cast<uint32_t>(data.content_type.get()),
          xe::path_to_utf8(package_path));
-  if (std::filesystem::remove_all(package_path) > 0) {
-    return X_ERROR_SUCCESS;
-  } else {
+  std::error_code ec;
+  const auto removed = std::filesystem::remove_all(package_path, ec);
+
+  if (ec) {
+    XELOGE("ContentManager: Failed to delete {}: {}",
+           xe::path_to_utf8(package_path), ec.message());
+    return X_ERROR_ACCESS_DENIED;
+  }
+
+  if (removed == 0) {
     return X_ERROR_FILE_NOT_FOUND;
   }
+  return X_ERROR_SUCCESS;
 }
 
 std::filesystem::path ContentManager::ResolveGameUserContentPath(

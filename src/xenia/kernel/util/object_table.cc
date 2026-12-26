@@ -479,17 +479,17 @@ X_HANDLE ObjectTable::TranslateHandle(X_HANDLE handle) {
 X_STATUS ObjectTable::AddNameMapping(const std::string_view name,
                                      X_HANDLE handle) {
   auto global_lock = global_critical_region_.Acquire();
-  if (name_table_.count(string_key_case(name))) {
+  if (name_table_.count(string_key_insensitive(name))) {
     return X_STATUS_OBJECT_NAME_COLLISION;
   }
-  name_table_.insert({string_key_case::create(name), handle});
+  name_table_.insert({string_key_insensitive::create(name), handle});
   return X_STATUS_SUCCESS;
 }
 
 void ObjectTable::RemoveNameMapping(const std::string_view name) {
   // Names are case-insensitive.
   auto global_lock = global_critical_region_.Acquire();
-  auto it = name_table_.find(string_key_case(name));
+  auto it = name_table_.find(string_key_insensitive(name));
   if (it != name_table_.end()) {
     name_table_.erase(it);
   }
@@ -499,7 +499,7 @@ X_STATUS ObjectTable::GetObjectByName(const std::string_view name,
                                       X_HANDLE* out_handle) {
   // Names are case-insensitive.
   auto global_lock = global_critical_region_.Acquire();
-  auto it = name_table_.find(string_key_case(name));
+  auto it = name_table_.find(string_key_insensitive(name));
   if (it == name_table_.end()) {
     *out_handle = X_INVALID_HANDLE_VALUE;
     return X_STATUS_OBJECT_NAME_NOT_FOUND;

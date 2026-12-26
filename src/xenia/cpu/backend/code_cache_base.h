@@ -233,15 +233,6 @@ class CodeCacheBase : public CodeCache {
     // Post-placement hook (e.g. VTune notification).
     self().OnCodePlaced(guest_address, function_info, code_execute_address,
                         func_info.code_size.total);
-
-    // Fix up indirection table. Dynamic code outside its range has no slot.
-    if (guest_address && indirection_table_base_ &&
-        HasIndirectionSlot(guest_address)) {
-      uint32_t* indirection_slot = reinterpret_cast<uint32_t*>(
-          indirection_table_base_ + (guest_address - kIndirectionTableBase));
-      *indirection_slot =
-          uint32_t(reinterpret_cast<uint64_t>(code_execute_address));
-    }
   }
 
   uint32_t PlaceData(const void* data, size_t length) {

@@ -161,16 +161,13 @@ TEST_CASE("PhysicalHeap vE0000000 alignment", "[memory]") {
     REQUIRE(translation_offset % heap.page_size() == 0);
   }
 
-  SECTION("alloc with alignment larger than page_size is rejected") {
-    // vE0000000 has a 0x1000 physical translation offset, so the host
-    // alignment check in PhysicalHeap::Alloc, which tests
-    // (address + host_address_offset_) % alignment, cannot be satisfied for
-    // an alignment above the page size where that offset is 0.
+  SECTION("alloc with alignment larger than page_size is physically aligned") {
     uint32_t alignment = 0x10000;  // 64KB
     uint32_t addr = 0;
     bool ok = heap.Alloc(0x10000, alignment, kMemoryAllocationReserve,
                          kMemoryProtectRead, false, &addr);
-    REQUIRE_FALSE(ok);
+    REQUIRE(ok);
+    REQUIRE(heap.GetPhysicalAddress(addr) % alignment == 0);
   }
 }
 
@@ -195,9 +192,7 @@ TEST_CASE("PhysicalHeap vE0000000 AllocRange alignment", "[memory]") {
   SECTION("AllocRange with large alignment succeeds via bottom-up") {
     // Bottom-up search picks a low parent address that translates to a
     // guest address inside the child heap, so BaseHeap::AllocFixed accepts
-    // it. The PhysicalHeap alignment check is host-based
-    // ((addr + host_address_offset_) % alignment), so the misalignment of
-    // the guest address itself is not rejected here.
+    // it.
     uint32_t alignment = 0x10000;
     uint32_t addr = 0;
     bool ok = heap.AllocRange(0xE0000000, 0xFFFCFFFF, 0x10000, alignment,
@@ -205,6 +200,44 @@ TEST_CASE("PhysicalHeap vE0000000 AllocRange alignment", "[memory]") {
                               false, &addr);
     REQUIRE(ok);
     REQUIRE(addr >= 0xE0000000);
+    REQUIRE(heap.GetPhysicalAddress(addr) % alignment == 0);
+  }
+}
+
+TEST_CASE("PhysicalHeap aligned allocations keep the one above intact",
+          "[memory]") {
+  VirtualHeap parent;
+  parent.Initialize(nullptr, nullptr, HeapType::kGuestPhysical, 0x00000000,
+                    0x20000000, 4096);
+
+  PhysicalHeap heap;
+  heap.Initialize(nullptr, nullptr, HeapType::kGuestPhysical, 0xE0000000,
+                  0x1FD00000, 4096, &parent);
+
+  const bool use_range = GENERATE(false, true);
+
+  for (uint32_t i = 0; i < 8; ++i) {
+    uint32_t neighbor = 0;
+    REQUIRE(heap.Alloc(0x1000, 0x1000, kMemoryAllocationReserve,
+                       kMemoryProtectRead, true, &neighbor));
+
+    uint32_t aligned = 0;
+
+    if (use_range) {
+      REQUIRE(heap.AllocRange(0xE0000000, 0xFFCFFFFF, 0x1000, 0x20000,
+                              kMemoryAllocationReserve, kMemoryProtectRead,
+                              true, &aligned));
+    } else {
+      REQUIRE(heap.Alloc(0x1000, 0x20000, kMemoryAllocationReserve,
+                         kMemoryProtectRead, true, &aligned));
+    }
+
+    uint32_t size = 0;
+    REQUIRE(heap.QuerySize(aligned, &size));
+    REQUIRE(size == 0x1000);
+    REQUIRE(heap.Release(aligned));
+    REQUIRE(heap.QuerySize(neighbor, &size));
+    REQUIRE(size == 0x1000);
   }
 }
 

@@ -960,6 +960,10 @@ std::span<const uint8_t> UserTracker::GetAchievementIcon(
 }
 
 void UserTracker::AddProperty(const uint64_t xuid, const Property* property) {
+  if (!spa_data_) {
+    return;
+  }
+
   auto user = kernel_state()->xam_state()->GetUserProfile(xuid);
   if (!user) {
     return;
@@ -1241,7 +1245,7 @@ X_RESULT UserTracker::CheckUserPrivilege(uint32_t user_index,
 }
 
 void UserTracker::UpdateContext(uint64_t xuid, uint32_t id, uint32_t value) {
-  if (!IsUserTracked(xuid)) {
+  if (!spa_data_ || !IsUserTracked(xuid)) {
     return;
   }
 
@@ -1279,7 +1283,7 @@ void UserTracker::UpdateContext(uint64_t xuid, uint32_t id, uint32_t value) {
 
 std::optional<uint32_t> UserTracker::GetUserContext(uint64_t xuid,
                                                     uint32_t id) const {
-  if (!IsUserTracked(xuid)) {
+  if (!spa_data_ || !IsUserTracked(xuid)) {
     return std::nullopt;
   }
 

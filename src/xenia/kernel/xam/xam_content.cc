@@ -1149,7 +1149,8 @@ dword_result_t xeXamContentLaunchImage(dword_t user_index,
     if (host_path.empty() || !std::filesystem::exists(host_path)) {
       const auto library =
           kernel_state()->emulator()->storage_root() / "xna_library";
-      const auto candidate = library / xe::to_path(content_data.file_name());
+      const auto candidate =
+          library / xe::to_path(xe::ensure_utf8(content_data.file_name()));
       xna::XnaPackageInfo xna_info;
       std::error_code ec;
       if (std::filesystem::exists(candidate, ec) &&
@@ -1833,7 +1834,8 @@ dword_result_t XamContentGetAttributesInternal_entry(
     // game's own id, which the content tree knows nothing of.
     const auto candidate =
         kernel_state()->emulator()->storage_root() / "xna_library" /
-        xe::to_path(xe::string_util::trim(content_data_ptr->file_name()));
+        xe::to_path(xe::ensure_utf8(
+            xe::string_util::trim(content_data_ptr->file_name())));
     if (xna::IsXnaPackage(candidate, nullptr)) {
       host_path = candidate;
     }
