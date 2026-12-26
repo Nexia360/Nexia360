@@ -202,13 +202,13 @@ struct XAUTH_SETTINGS {
 };
 
 struct XNQOSLISTENSTATS {
-  uint32_t size_of_struct;
-  uint32_t requests_received_count;
-  uint32_t probes_received_count;
-  uint32_t slots_full_discards_count;
-  uint32_t data_replies_sent_count;
-  uint32_t data_reply_bytes_sent;
-  uint32_t probe_replies_sent_count;
+  xe::be<uint32_t> size_of_struct;
+  xe::be<uint32_t> requests_received_count;
+  xe::be<uint32_t> probes_received_count;
+  xe::be<uint32_t> slots_full_discards_count;
+  xe::be<uint32_t> data_replies_sent_count;
+  xe::be<uint32_t> data_reply_bytes_sent;
+  xe::be<uint32_t> probe_replies_sent_count;
 };
 static_assert_size(XNQOSLISTENSTATS, 0x1C);
 
@@ -960,9 +960,11 @@ dword_result_t NetDll_XNetInAddrToServer_entry(dword_t caller,
     return static_cast<uint32_t>(X_WSAError::X_WSAEINVAL);
   }
 
-  pina->s_addr = htonl(server_addr);
+  if (pina) {
+    pina->s_addr = htonl(server_addr);
 
-  XELOGI("Server IP: {}", ip_to_string(*pina));
+    XELOGI("Server IP: {}", ip_to_string(*pina));
+  }
 
   return X_ERROR_SUCCESS;
 }
@@ -1274,9 +1276,6 @@ dword_result_t NetDll_XNetDnsLookup_entry(dword_t caller, lpstring_t host,
 
   auto run = [=](std::stop_token stop_token) {
     if (stop_token.stop_requested()) {
-      dns->cina = 0;
-      dns->status = X_ERROR_SUCCESS;
-      xboxkrnl::xeNtSetEvent(event_handle, nullptr);
       return;
     }
 
@@ -1285,6 +1284,15 @@ dword_result_t NetDll_XNetDnsLookup_entry(dword_t caller, lpstring_t host,
 
     const int status =
         getaddrinfo(host_name.c_str(), nullptr, &hints, &addr_info);
+
+    std::unique_lock lock(dns_lookup_mutex);
+
+    if (stop_token.stop_requested()) {
+      if (addr_info) {
+        freeaddrinfo(addr_info);
+      }
+      return;
+    }
 
     if (status) {
       XELOGI("DNS Lookup: Failed");
@@ -1380,11 +1388,16 @@ dword_result_t NetDll_XNetQosServiceLookup_entry(dword_t caller, dword_t flags,
   const uint32_t qos_address = kernel_memory()->SystemHeapAlloc(sizeof(XNQOS));
   XNQOS* qos = kernel_memory()->TranslateVirtual<XNQOS*>(qos_address);
 
+  std::memset(qos, 0, sizeof(XNQOS));
+
   *qos_ptr = qos_address;
 
   qos->count_pending = 1;
+  qos->count = 1;
 
   auto run = [=](std::stop_token stop_token) {
+    std::unique_lock lock(qos_lookup_mutex);
+
     if (stop_token.stop_requested()) {
       return;
     }
@@ -1410,7 +1423,6 @@ dword_result_t NetDll_XNetQosServiceLookup_entry(dword_t caller, dword_t flags,
                          XNET_XNQOSINFO::TARGET_CONTACTED;
 
     qos->count_pending = 0;
-    qos->count = 1;
 
     // If COMPLETE, TARGET_CONTACTED or PARTIAL_COMPLETE flag is set then set
     // event.
@@ -1419,8 +1431,10 @@ dword_result_t NetDll_XNetQosServiceLookup_entry(dword_t caller, dword_t flags,
 
   std::jthread qos_lookup_thread(run);
 
-  std::unique_lock lock(qos_lookup_mutex);
-  qos_lookup_threads[qos_address] = qos_lookup_thread.get_stop_source();
+  {
+    std::unique_lock lock(qos_lookup_mutex);
+    qos_lookup_threads[qos_address] = qos_lookup_thread.get_stop_source();
+  }
 
   qos_lookup_thread.detach();
 
@@ -1614,6 +1628,8 @@ dword_result_t NetDll_XNetQosLookup_entry(
   const uint32_t qos_address = kernel_memory()->SystemHeapAlloc(size);
   XNQOS* qos = kernel_memory()->TranslateVirtual<XNQOS*>(qos_address);
 
+  std::memset(qos, 0, size);
+
   *qos_ptr = qos_address;
 
   // 415707D1 uses count_pending to determine completion relying on async
@@ -1621,6 +1637,7 @@ dword_result_t NetDll_XNetQosLookup_entry(
   // Therefore it expects qos->count_pending != 0 on return, otherwise will
   // cause QoS lookup spam.
   qos->count_pending = count;
+  qos->count = count;
 
   auto run = [=, shared_session_ids = session_ids](std::stop_token stop_token) {
     for (uint32_t i = 0; i < count && !stop_token.stop_requested(); i++) {
@@ -1631,6 +1648,12 @@ dword_result_t NetDll_XNetQosLookup_entry(
       if (i < shared_session_ids->size()) {
         const uint64_t session_id = shared_session_ids->at(i).as_uintBE64();
         chunk = kernel_state()->GetXboxLiveAPI()->QoSGet(session_id);
+      }
+
+      std::unique_lock lock(qos_lookup_mutex);
+
+      if (stop_token.stop_requested()) {
+        return;
       }
 
       if (chunk.http_code == HTTP_STATUS_CODE::HTTP_OK) {
@@ -1659,7 +1682,12 @@ dword_result_t NetDll_XNetQosLookup_entry(
 
       qos->count_pending =
           std::max(static_cast<int32_t>(qos->count_pending - 1), 0);
-      qos->count++;
+    }
+
+    std::unique_lock lock(qos_lookup_mutex);
+
+    if (stop_token.stop_requested()) {
+      return;
     }
 
     // If COMPLETE or TARGET_CONTACTED flag is then set event.
@@ -1670,8 +1698,10 @@ dword_result_t NetDll_XNetQosLookup_entry(
 
   std::jthread qos_lookup_thread(run);
 
-  std::unique_lock lock(qos_lookup_mutex);
-  qos_lookup_threads[qos_address] = qos_lookup_thread.get_stop_source();
+  {
+    std::unique_lock lock(qos_lookup_mutex);
+    qos_lookup_threads[qos_address] = qos_lookup_thread.get_stop_source();
+  }
 
   // 5345081A expects QoS results immediately on return, assume this behavior is
   // expected due to probes count of 0.

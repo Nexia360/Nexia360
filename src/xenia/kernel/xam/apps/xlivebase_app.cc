@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include <algorithm>
+#include <ranges>
 #include <span>
 
 #include "xenia/kernel/xam/apps/xlivebase_app.h"
@@ -58,6 +60,16 @@ namespace apps {
 // therefore we can retain the functionality for now.
 // Alternatively we could rely on the ordinal for async tasks instead of message
 // ID?
+
+namespace {
+
+template <std::ranges::viewable_range R>
+auto Paginate(R&& items, uint32_t start_index, uint32_t max_count) {
+  return std::views::all(std::forward<R>(items)) |
+         std::views::drop(start_index) | std::views::take(max_count);
+}
+
+}  // namespace
 
 XLiveBaseApp::XLiveBaseApp(KernelState* kernel_state)
     : App(kernel_state, 0xFC) {}
@@ -590,7 +602,7 @@ X_HRESULT XLiveBaseApp::XPresenceCreateEnumerator(uint32_t buffer_ptr,
       kernel_state_->xam_state()->GetUserProfile(user_index)->xuid();
 
   auto e = make_object<XStaticEnumerator<X_ONLINE_PRESENCE>>(kernel_state_,
-                                                             num_peers);
+                                                             max_peers);
   auto result = e->Initialize(user_index, app_id(), 0x5801A, 0x5801B, 0);
 
   if (XFAILED(result)) {
@@ -600,18 +612,19 @@ X_HRESULT XLiveBaseApp::XPresenceCreateEnumerator(uint32_t buffer_ptr,
   const auto peer_xuids =
       std::vector<uint64_t>(peer_xuids_ptr, peer_xuids_ptr + num_peers);
 
-  for (auto i = starting_index; i < e->items_per_enumerate(); i++) {
+  for (uint32_t i = starting_index; i < num_peers; i++) {
     const xe::be<uint64_t> peer_xuid = peer_xuids[i];
 
     const auto friends_manager = kernel_state_->friends_manager();
     const auto presence_manager = kernel_state_->presence_manager();
+
+    auto item = e->AppendItem();
 
     if (friends_manager->IsFriend(user_xuid, peer_xuid)) {
       const auto presence =
           friends_manager->GetFriendPresence(user_xuid, peer_xuid);
 
       if (presence.has_value()) {
-        auto item = e->AppendItem();
         *item = presence.value();
       }
     } else if (presence_manager->IsSubscribed(user_xuid, peer_xuid)) {
@@ -619,10 +632,11 @@ X_HRESULT XLiveBaseApp::XPresenceCreateEnumerator(uint32_t buffer_ptr,
           presence_manager->GetSubscription(user_xuid, peer_xuid);
 
       if (subscription.has_value()) {
-        auto item = e->AppendItem();
         *item = subscription.value();
       }
     }
+
+    item->xuid = peer_xuid;
   }
 
   const uint32_t presence_buffer_size =
@@ -899,7 +913,7 @@ X_HRESULT XLiveBaseApp::XFriendsCreateEnumerator(uint32_t buffer_ptr,
     return result;
   }
 
-  for (auto i = friends_starting_index; i < e->items_per_enumerate(); i++) {
+  for (uint32_t i = friends_starting_index; i < X_ONLINE_MAX_FRIENDS; i++) {
     const auto peer = kernel_state_->friends_manager()->GetFriendFromIndex(
         profile->xuid(), i);
 
@@ -1293,38 +1307,28 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
     return X_E_FAIL;
   }
 
-  const auto module = kernel_state_->GetExecutableModule();
-  xe::xex2_version title_version = {};
-
-  if (module) {
-    xex2_opt_execution_info* info = nullptr;
-    module->GetOptHeader(XEX_HEADER_EXECUTION_INFO, &info);
-
-    if (info) {
-      title_version = info->version();
-    }
-  }
-
   bool route_backend =
       cvars::xstorage_backend &&
       (cvars::xstorage_user_data_backend ||
        facility_type != X_STORAGE_FACILITY::FACILITY_PER_USER_TITLE);
 
+  const uint32_t starting_index = unmarshaller.StartingIndex();
+  const uint32_t max_items = std::min<uint32_t>(
+      unmarshaller.MaxResultsToReturn(), available_to_return_items);
+
   bool enumerated_backend = false;
 
   if (route_backend) {
-    const uint32_t max_items = std::min<uint32_t>(
-        unmarshaller.MaxResultsToReturn(), available_to_return_items);
-
     const auto enumeration_result =
         kernel_state_->GetXboxLiveAPI()->XStorageEnumerate(
-            host_enumeration_path_base, max_items);
+            host_enumeration_path_base, starting_index + max_items);
 
     const auto& enumerated_files = enumeration_result.first;
     enumerated_backend = enumeration_result.second;
 
-    for (uint32_t item_index = unmarshaller.StartingIndex();
-         const auto& entry : enumerated_files->Items()) {
+    for (uint32_t item_index = 0;
+         const auto& entry :
+         Paginate(enumerated_files->Items(), starting_index, max_items)) {
       std::string filename = utf8::find_name_from_path(entry.FilePath(), '/');
 
       // Path must use /
@@ -1340,12 +1344,12 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
       xe::string_util::copy_and_swap_truncating(
           item_path_ptr, guest_backend_item_path, X_ONLINE_MAX_PATHNAME_LENGTH);
 
-      items_array_ptr[item_index].path_name =
-          static_cast<uint32_t>(guest_backend_item_path.size());
+      items_array_ptr[item_index].path_name = static_cast<uint16_t>(
+          xe::string_util::size_in_bytes(guest_backend_item_path));
       items_array_ptr[item_index].path_name_ptr = item_path_address;
 
       items_array_ptr[item_index].title_id = entry.TitleID();
-      items_array_ptr[item_index].title_version = title_version.value;
+      items_array_ptr[item_index].title_version = entry.TitleVersion();
       items_array_ptr[item_index].owner_puid = entry.OwnerPUID();
       items_array_ptr[item_index].country_id = entry.CountryID();
       items_array_ptr[item_index].content_type = entry.ContentType();
@@ -1365,14 +1369,15 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
       XELOGI("{}: Added storage item: {}", __func__, filename);
 
       item_index++;
-
-      if (item_index >= available_to_return_items) {
-        break;
-      }
     }
 
     if (enumerated_backend) {
-      results_ptr->total_num_items = enumerated_files->TotalNumItems();
+      const uint32_t num_items_returned = results_ptr->num_items_returned;
+      const uint32_t total_num_items =
+          std::max(enumerated_files->TotalNumItems(),
+                   static_cast<uint32_t>(enumerated_files->Items().size()));
+
+      results_ptr->total_num_items = num_items_returned ? total_num_items : 0;
       result = X_E_SUCCESS;
     }
   }
@@ -1387,35 +1392,10 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
     std::string item_parent =
         std::filesystem::path(symlink_enumeration_path).parent_path().string();
 
-    // Match Wildcards: /*file.cfg and filename literal file.cfg
-    std::string wildcard_item_filename = filename;
-    std::string item_filename_literal = filename;
-
-    bool has_wildcard = false;
-
-    if (std::find(wildcard_item_filename.begin(), wildcard_item_filename.end(),
-                  '*') != wildcard_item_filename.end()) {
-      has_wildcard = true;
-
-      std::replace(wildcard_item_filename.begin(), wildcard_item_filename.end(),
-                   '*', '?');
-      std::erase(item_filename_literal, '*');
-    }
-
     vfs::Entry* folder = kernel_state_->file_system()->ResolvePath(item_parent);
 
-    uint32_t total_num_items = 0;
-
-    if (folder) {
-      for (const auto& child : folder->children()) {
-        if (!(child->attributes() & X_FILE_ATTRIBUTE_DIRECTORY)) {
-          total_num_items += 1;
-        }
-      }
-    }
-
     xe::filesystem::WildcardEngine enumeration_engine;
-    enumeration_engine.SetRule(wildcard_item_filename);
+    enumeration_engine.SetRule(filename);
 
     size_t itr_index = 0;
     std::vector<vfs::Entry*> entries = {};
@@ -1431,16 +1411,10 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
             entries.push_back(entry);
           }
         }
-      } while (entry && entries.size() < available_to_return_items);
+      } while (entry);
     }
 
-    if (has_wildcard && !item_filename_literal.empty()) {
-      entry = folder->GetChild(item_filename_literal);
-
-      if (entry) {
-        entries.push_back(entry);
-      }
-    }
+    const uint32_t total_num_items = static_cast<uint32_t>(entries.size());
 
     // Files are returned in order from most to least recently modified.
     std::sort(entries.begin(), entries.end(),
@@ -1448,8 +1422,8 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
                 return entry_1->write_timestamp() > entry_2->write_timestamp();
               });
 
-    for (uint32_t item_index = unmarshaller.StartingIndex();
-         const auto entry : entries) {
+    for (uint32_t item_index = 0;
+         const auto entry : Paginate(entries, starting_index, max_items)) {
       // Path must use /
       std::u16string guest_item_path;
 
@@ -1471,8 +1445,8 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
       xe::string_util::copy_and_swap_truncating(
           item_path_ptr, guest_item_path.c_str(), X_ONLINE_MAX_PATHNAME_LENGTH);
 
-      items_array_ptr[item_index].path_name =
-          static_cast<uint32_t>(guest_item_path.size());
+      items_array_ptr[item_index].path_name = static_cast<uint16_t>(
+          xe::string_util::size_in_bytes(guest_item_path));
       items_array_ptr[item_index].path_name_ptr = item_path_address;
 
       const uint32_t size_bytes = static_cast<uint32_t>(entry->size());
@@ -1481,11 +1455,10 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
           XCONFIG_USER_CATEGORY, XCONFIG_USER_COUNTRY);
 
       items_array_ptr[item_index].title_id = kernel_state_->title_id();
-      items_array_ptr[item_index].title_version = title_version.value;
+      items_array_ptr[item_index].title_version = 0;
       items_array_ptr[item_index].owner_puid = 0;
       items_array_ptr[item_index].country_id = country_id;
-      items_array_ptr[item_index].content_type =
-          static_cast<uint32_t>(XContentType::kStorageDownload);
+      items_array_ptr[item_index].content_type = X_STORAGE_CONTENT_TYPE_BLOB;
       items_array_ptr[item_index].storage_size =
           size_bytes;  // XStorageDownloadToMemory -> buffer_size 464F07ED
       items_array_ptr[item_index].installed_size =
@@ -1498,10 +1471,6 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
       XELOGI("{}: Added storage item: {}", __func__, entry->name());
 
       item_index++;
-
-      if (item_index >= available_to_return_items) {
-        break;
-      }
     }
 
     results_ptr->total_num_items = total_num_items;
@@ -1512,7 +1481,7 @@ X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t buffer_ptr) {
       "{}: Available Items Space: {}, Storage Items: {}, Start Index: {}, Max "
       "Items: {}, Server Path: {}",
       __func__, available_to_return_items,
-      results_ptr->num_items_returned.get(), unmarshaller.StartingIndex(),
+      results_ptr->num_items_returned.get(), starting_index,
       unmarshaller.MaxResultsToReturn(), guest_enumeration_path);
 
   return result;
@@ -2106,14 +2075,15 @@ X_HRESULT XLiveBaseApp::XStorageBuildServerPath(uint32_t buffer_ptr) {
   uint32_t server_path_length = 0;
 
   if (args->server_path_ptr) {
-    const size_t size_bytes = xe::string_util::size_in_bytes(guest_path, true);
+    const size_t required_length =
+        xe::string_util::size_in_bytes(guest_path, true) / sizeof(char16_t);
 
     // Ensure server path buffer has enough space
     if (args->server_path_length_ptr) {
       server_path_length = xe::load_and_swap<uint32_t>(
           memory_->TranslateVirtual(args->server_path_length_ptr));
 
-      if (server_path_length < size_bytes) {
+      if (server_path_length < required_length) {
         return X_E_INVALIDARG;
       }
     }
@@ -2869,12 +2839,16 @@ X_HRESULT XLiveBaseApp::XUserValidateAvatarManifest(uint32_t buffer_ptr) {
     return deserialize_result;
   }
 
-  X_VALIDATE_AVATAR_MANIFEST_RESULT* valiate_avatar_manifest =
+  X_VALIDATE_AVATAR_MANIFEST_RESULT* validate_avatar_manifest =
       unmarshaller.Results<X_VALIDATE_AVATAR_MANIFEST_RESULT>();
+
+  if (!validate_avatar_manifest) {
+    return X_E_INVALIDARG;
+  }
 
   unmarshaller.ZeroResults();
 
-  valiate_avatar_manifest->ValidationResult = true;
+  validate_avatar_manifest->ValidationResult = true;
 
   return X_E_SUCCESS;
 }
@@ -2964,19 +2938,13 @@ X_HRESULT XLiveBaseApp::XOnlineCallWebService(uint32_t buffer_ptr) {
   XLIVEBASE_WEBSERVICETASK_CALL* data =
       memory_->TranslateVirtual<XLIVEBASE_WEBSERVICETASK_CALL*>(buffer_ptr);
 
-  std::string uri = memory_->TranslateVirtual<char*>(data->uri);
-  std::string verb = memory_->TranslateVirtual<char*>(data->verb);
-  std::string request_filter =
-      memory_->TranslateVirtual<char*>(data->request_filter_ptr);
-  std::string response_filter =
-      memory_->TranslateVirtual<char*>(data->response_filter_ptr);
-  std::string sts_relying_party_id =
-      memory_->TranslateVirtual<char*>(data->sts_relying_party_id_ptr);
+  if (data->http_status_code_ptr) {
+    xe::be<uint32_t>* http_status_code =
+        memory_->TranslateVirtual<xe::be<uint32_t>*>(
+            data->http_status_code_ptr);
 
-  xe::be<uint32_t>* http_status_code =
-      memory_->TranslateVirtual<xe::be<uint32_t>*>(data->http_status_code_ptr);
-
-  *http_status_code = HTTP_STATUS_CODE::HTTP_OK;
+    *http_status_code = HTTP_STATUS_CODE::HTTP_OK;
+  }
 
   return X_E_SUCCESS;
 }
@@ -2991,17 +2959,15 @@ X_HRESULT XLiveBaseApp::XOnlineGetWebServiceTaskBufferSize(
       memory_->TranslateVirtual<XLIVEBASE_WEBSERVICETASK_GETBUFFERSIZE*>(
           buffer_ptr);
 
-  std::string uri = memory_->TranslateVirtual<char*>(get_buffer_size->uri_ptr);
-  std::string request_filter =
-      memory_->TranslateVirtual<char*>(get_buffer_size->request_filter_ptr);
-  std::string response_filter =
-      memory_->TranslateVirtual<char*>(get_buffer_size->response_filter_ptr);
+  if (!get_buffer_size->task_buffer_size_ptr) {
+    return X_E_INVALIDARG;
+  }
 
-  xe::be<uint32_t>* task_biffer_size =
+  xe::be<uint32_t>* task_buffer_size =
       memory_->TranslateVirtual<xe::be<uint32_t>*>(
           get_buffer_size->task_buffer_size_ptr);
 
-  *task_biffer_size = 0;
+  *task_buffer_size = X_WEBSERVICETASK_MIN_BUFFER_SIZE;
 
   return X_E_SUCCESS;
 }

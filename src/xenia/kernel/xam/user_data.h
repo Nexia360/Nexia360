@@ -194,12 +194,17 @@ class UserData {
       return kMaxUserDataSize;
     }
 
-    return std::min(static_cast<uint32_t>(get_max_size(id)), provided_size);
+    const uint32_t max_size = get_max_size(id);
+
+    return std::min(max_size ? max_size : kMaxUserDataSize, provided_size);
   }
 
   size_t get_data_size() const {
     return sizeof(X_USER_DATA) + extended_data_.size();
   }
+
+  static std::span<const uint8_t> get_guest_value(uint32_t id,
+                                                  const X_USER_DATA& user_data);
 
   // Settings specific
   static size_t get_data_size(uint32_t id, const X_USER_DATA* user_data) {

@@ -209,7 +209,10 @@ X_HRESULT XgiApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
         return X_E_FAIL;
       }
 
-      return session->MigrateHost(data);
+      const auto result = session->MigrateHost(data);
+      kernel_state()->GetXboxLiveAPI()->clearXnaddrCache();
+
+      return result;
     }
     case 0x000B0021: {
       assert_true(!buffer_length ||
@@ -805,13 +808,15 @@ X_HRESULT XgiApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
       XUSER_PROPERTY* property = memory_->TranslateVirtual<XUSER_PROPERTY*>(
           xgi_property->property_address);
 
+      xe::be<uint32_t>* property_size =
+          memory_->TranslateVirtual<xe::be<uint32_t>*>(
+              xgi_property->property_size_ptr);
+
       XELOGD("XGIUserGetProperty - Property requested: {:08X} XUID: {:16X}",
              property->property_id.get(), user->xuid());
 
       return kernel_state_->xam_state()->user_tracker()->GetProperty(
-          user->xuid(),
-          memory_->TranslateVirtual<uint32_t*>(xgi_property->property_size_ptr),
-          property);
+          user->xuid(), property_size, property);
     }
     case 0x000B0071: {
       assert_true(!buffer_length ||

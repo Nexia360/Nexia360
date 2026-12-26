@@ -937,13 +937,14 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
                                                        const uint8_t* data,
                                                        size_t data_size) {
   response_data chunk = {};
-  CURL* curl_handle = curl_easy_init();
-  CURLcode result;
 
   if (GetInitState() == InitState::Failed) {
     XELOGE("XLiveAPI::Post: Initialization failed");
     return PraseResponse(chunk);
   }
+
+  CURL* curl_handle = curl_easy_init();
+  CURLcode result;
 
   if (!curl_handle) {
     XELOGE("XLiveAPI::Post: Cannot initialize CURL");
@@ -1005,13 +1006,14 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
 // Delete data from the server
 std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Delete(std::string endpoint) {
   response_data chunk = {};
-  CURL* curl_handle = curl_easy_init();
-  CURLcode result;
 
   if (GetInitState() == InitState::Failed) {
     XELOGE("XLiveAPI::Delete: Initialization failed");
     return PraseResponse(chunk);
   }
+
+  CURL* curl_handle = curl_easy_init();
+  CURLcode result;
 
   if (!curl_handle) {
     XELOGE("XLiveAPI::Delete: Cannot initialize CURL");
@@ -1032,12 +1034,16 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Delete(std::string endpoint) {
   curl_easy_setopt(curl_handle, CURLOPT_CUSTOMREQUEST, "DELETE");
   curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headers);
   curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, NexiaUserAgent());
+  curl_easy_setopt(curl_handle, CURLOPT_CONNECTTIMEOUT, 5L);
+  curl_easy_setopt(curl_handle, CURLOPT_TIMEOUT, 8L);
 
   result = curl_easy_perform(curl_handle);
 
   if (result != CURLE_OK) {
     XELOGE("XLiveAPI::Delete: CURL Error Code: {}",
            static_cast<uint32_t>(result));
+    curl_easy_cleanup(curl_handle);
+    curl_slist_free_all(headers);
     return PraseResponse(chunk);
   }
 
@@ -1074,10 +1080,6 @@ std::vector<HTTPResponseObjectJSON> XLiveAPI::GetMulti(
   if (headers == NULL) {
     return {};
   }
-
-  curl_easy_setopt(curl_multi_handle, CURLOPT_HTTP_VERSION,
-                   CURL_HTTP_VERSION_2_0);
-  // curl_easy_setopt(curl_multi_handle, CURLOPT_PIPEWAIT, 1L);
 
   std::unordered_map<CURL*, std::unique_ptr<response_data>> tasks;
 
@@ -3180,10 +3182,9 @@ const std::vector<std::unique_ptr<SessionObjectJSON>> XLiveAPI::SessionSearch(
     }
   }
 
-  for (auto& guest_property : guest_properties) {
-    const xam::Property property(
-        guest_property.property_id.get(), sizeof(xam::X_USER_DATA),
-        reinterpret_cast<uint8_t*>(&guest_property.data.data));
+  for (const auto& guest_property : guest_properties) {
+    const xam::Property property(guest_property.property_id.get(),
+                                 guest_property.data);
 
     if (!property.IsContext()) {
       property_filters.push_back(property);
@@ -4274,6 +4275,7 @@ XLiveAPI::XStorageEnumerate(std::string server_path, uint32_t max_items) {
                                        static_cast<int>(server_path.size()));
 
   if (!encoded_url) {
+    curl_easy_cleanup(curl);
     return {};
   }
 

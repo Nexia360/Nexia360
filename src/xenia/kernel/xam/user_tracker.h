@@ -96,7 +96,7 @@ class UserTracker {
 
   // Property
   void AddProperty(const uint64_t xuid, const Property* property);
-  X_STATUS GetProperty(const uint64_t xuid, uint32_t* property_size,
+  X_STATUS GetProperty(const uint64_t xuid, xe::be<uint32_t>* property_size,
                        XUSER_PROPERTY* property);
   const Property* GetProperty(const uint64_t xuid, const uint32_t id) const;
   std::vector<AttributeKey> GetUserPropertyIds(uint64_t xuid) const;

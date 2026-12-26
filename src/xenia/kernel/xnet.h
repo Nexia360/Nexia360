@@ -262,12 +262,14 @@ using namespace xe::literals;
 #define X_ONLINE_MAX_PATHNAME_LENGTH                        255
 #define X_STORAGE_MAX_MEMORY_BUFFER_SIZE                    100000000
 #define X_STORAGE_MAX_RESULTS_TO_RETURN                     256
+#define X_STORAGE_CONTENT_TYPE_PACKAGE                      0
+#define X_STORAGE_CONTENT_TYPE_BLOB                         1
 #define X_ONLINE_MAX_XSTRING_VERIFY_LOCALE                  512
 #define X_ONLINE_MAX_XSTRING_VERIFY_STRING_DATA             10
-#define X_MAX_RICHPRESENCE_SIZE_EXTRA                       100 // 4D5308AB uses rich presence string > 64
 #define X_ONLINE_MAX_XINVITE_DISPLAY_STRING                 255
 #define X_ONLINE_MAX_STATS_ESTIMATE_RATING_COUNT            101
 #define X_ONLINE_MAX_MUSTLIST                               250
+#define X_WEBSERVICETASK_MIN_BUFFER_SIZE                    7016
 
 #define X_PARTY_MAX_USERS                                   32
 #define X_PARTY_USER_ISLOCAL                                0x00000001
@@ -1191,6 +1193,7 @@ static_assert_size(STRING_VERIFY_RESPONSE, 0x6);
 struct X_VALIDATE_AVATAR_MANIFEST_RESULT {
   uint8_t ValidationResult;
 };
+static_assert_size(X_VALIDATE_AVATAR_MANIFEST_RESULT, 0x1);
 
 struct FIND_USER_INFO {
   xe::be<uint64_t> xuid;
@@ -1423,7 +1426,7 @@ struct CONTENT_INFO {
   xe::be<uint16_t> offer_name_length;
   xe::be<uint32_t> offer_name;  // char16_t*
   xe::be<uint32_t> offer_type;
-  xe::be<uint8_t> content_id;
+  uint8_t content_id[20];
   xe::be<uint32_t> title_id;
   xe::be<uint32_t> title_category;
   xe::be<uint16_t> title_name_length;
@@ -1437,12 +1440,6 @@ struct CONTENT_INFO {
   xe::be<uint32_t> sell_text;  // char16_t*
   xe::be<uint8_t> prices_length;
   xe::be<uint32_t> prices;  // OFFER_PRICE*
-  xe::be<uint32_t> unkn1;
-  xe::be<uint32_t> unkn2;
-  xe::be<uint32_t> unkn3;
-  xe::be<uint32_t> unkn4;
-  xe::be<uint16_t> unkn5;
-  xe::be<uint8_t> unkn6;
 };
 static_assert_size(CONTENT_INFO, 0x4E);
 
@@ -1467,14 +1464,14 @@ struct GET_BANNER_LIST_RESPONSE {
 static_assert_size(GET_BANNER_LIST_RESPONSE, 0x14);
 
 struct BANNER_LIST_ENTRY {
-  xe::be<uint8_t> banner_type;
-  xe::be<uint32_t> is_my_game;
+  uint8_t banner_type;
+  uint8_t padding;
   xe::be<uint16_t> width;
   xe::be<uint16_t> height;
   xe::be<uint16_t> path_length;
   xe::be<uint32_t> path;
 };
-static_assert_size(BANNER_LIST_ENTRY, 0xF);
+static_assert_size(BANNER_LIST_ENTRY, 0xC);
 
 struct BANNER_LIST_HOT_ENTRY {
   xe::be<uint8_t> banner_type;
