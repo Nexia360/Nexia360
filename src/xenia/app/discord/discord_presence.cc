@@ -7,6 +7,7 @@
 ******************************************************************************
 */
 
+#include <algorithm>
 #include <ctime>
 #include <regex>
 
@@ -50,6 +51,10 @@ void DiscordPresence::Update() {
 }
 
 void DiscordPresence::NotPlaying() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  players_.clear();
+  current_details_.clear();
+
   DiscordRichPresence discordPresence = {};
   discordPresence.state = "Idle";
   discordPresence.details = "Standby";
@@ -65,6 +70,8 @@ void DiscordPresence::PlayingTitle(const std::string_view game_title,
     return;
   }
 
+  std::lock_guard<std::mutex> lock(mutex_);
+
   if (!start_time) {
     start_time = time(0);
   }
@@ -78,12 +85,14 @@ void DiscordPresence::PlayingTitle(const std::string_view game_title,
 void DiscordPresence::UpdateSession(uint32_t title_id,
                                     const kernel::XSESSION_INFO* session_info,
                                     uint32_t party_size, uint32_t party_max,
-                                    uint64_t host_xuid) {
+                                    uint64_t host_xuid, uint64_t update_tag) {
+  std::lock_guard<std::mutex> lock(mutex_);
+
   bool reset = false;
 
   if (session_info) {
     kernel::X_INVITE_INFO invite = {};
-    invite.xuid_invitee = 0;  // Filled on join
+    invite.xuid_invitee = update_tag;
     invite.xuid_inviter = host_xuid;
     invite.title_id = title_id;
     invite.host_info = *session_info;
@@ -123,13 +132,64 @@ void DiscordPresence::UpdateSession(uint32_t title_id,
   UpdatePresence();
 }
 
+void DiscordPresence::UpdatePlayers(const std::vector<std::string>& gamertags) {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  if (!initialized_ || gamertags == players_) {
+    return;
+  }
+
+  players_ = gamertags;
+  UpdatePresence();
+}
+
+std::string DiscordPresence::BuildState() {
+  constexpr size_t kMaxStateLength = 127;
+  constexpr size_t kMaxPlayersLength = 72;
+
+  if (players_.empty()) {
+    return current_state_;
+  }
+
+  std::string players = "With " + players_.front();
+  size_t shown = 1;
+  while (shown < players_.size() &&
+         players.size() + players_[shown].size() + 2 <= kMaxPlayersLength) {
+    players += ", " + players_[shown];
+    shown++;
+  }
+  if (shown < players_.size()) {
+    players += fmt::format(" +{}", players_.size() - shown);
+  }
+
+  if (current_state_.empty()) {
+    return players;
+  }
+
+  const std::string separator = " | ";
+  std::string state = current_state_;
+  const size_t available =
+      kMaxStateLength -
+      std::min(kMaxStateLength, players.size() + separator.size());
+  if (state.size() > available) {
+    size_t end = available;
+    while (end > 0 && (static_cast<uint8_t>(state[end]) & 0xC0) == 0x80) {
+      end--;
+    }
+    state.resize(end);
+  }
+  return state.empty() ? players : state + separator + players;
+}
+
 void DiscordPresence::UpdatePresence() {
   if (current_details_.empty()) {
     return;
   }
 
+  const std::string state = BuildState();
+
   DiscordRichPresence discordPresence = {};
-  discordPresence.state = current_state_.c_str();
+  discordPresence.state = state.c_str();
   discordPresence.details = current_details_.c_str();
   discordPresence.largeImageKey = "app";
   discordPresence.largeImageText = "Nexia360";

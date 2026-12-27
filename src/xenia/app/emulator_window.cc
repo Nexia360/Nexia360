@@ -24,6 +24,8 @@
 #pragma clang diagnostic pop
 #endif
 
+#include "xenia/app/community_dialog.h"
+#include "xenia/app/community_tabs.h"
 #include "xenia/app/console_settings_dialog.h"
 #include "xenia/app/content_list_dialog.h"
 #include "xenia/app/guide_dialog.h"
@@ -53,6 +55,7 @@
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/title_id_utils.h"
+#include "xenia/kernel/util/nexia_party.h"
 #include "xenia/kernel/util/title_update_downloader.h"
 #include "xenia/kernel/util/title_update_manager.h"
 #include "xenia/kernel/xam/avatar_editor/editor_session.h"
@@ -278,6 +281,7 @@ EmulatorWindow::~EmulatorWindow() {
   // Before anything else: the boot animation's timer captures `this` and would
   // otherwise still be counting down to a dashboard that has nowhere to go.
   CancelPendingDashboard();
+  kernel::NexiaParty::Get().SetPanelOpener(nullptr);
   // Notify the ImGui drawer that the immediate drawer is being destroyed.
   ShutdownGraphicsSystemPresenterPainting();
 }
@@ -1026,6 +1030,10 @@ void EmulatorWindow::XMPConfigDialog::OnDraw(ImGuiIO& io) {
 bool EmulatorWindow::Initialize() {
   window_->AddListener(&window_listener_);
   window_->AddInputListener(&window_listener_, kZOrderEmulatorWindowInput);
+
+  kernel::NexiaParty::Get().SetPanelOpener([this]() {
+    app_context_.CallInUIThread([this]() { OpenCommunityDialog(); });
+  });
 
   // Main menu.
   // FIXME: This code is really messy.
@@ -2469,7 +2477,41 @@ void EmulatorWindow::ToggleProfilesConfigDialog() {
   }
 }
 
+void EmulatorWindow::OpenCommunityDialog() {
+  if (community_dialog_) {
+    return;
+  }
+  auto* kernel_state = emulator_->kernel_state();
+  if (kernel_state->xam_state()->IsUIActive()) {
+    return;
+  }
+
+  std::vector<std::unique_ptr<CommunityTab>> tabs;
+  tabs.push_back(MakePartyTab());
+  tabs.push_back(MakeFriendsTab([this]() { ToggleFriendsDialog(); }));
+  tabs.push_back(MakeMessagesTab([this]() { ToggleTextMessagesDialog(); },
+                                 [this]() { ToggleVoiceMessagesDialog(); }));
+  tabs.push_back(MakeGamesTab());
+
+  disable_hotkeys_ = true;
+  kernel_state->BroadcastNotification(kXNotificationSystemUI, 1);
+  kernel_state->xam_state()->is_xam_dialog_present_.store(true);
+
+  community_dialog_ =
+      new CommunityDialog(imgui_drawer_.get(), this, std::move(tabs));
+  community_dialog_->set_closed_callback([this]() {
+    community_dialog_ = nullptr;
+    disable_hotkeys_ = false;
+    emulator_->kernel_state()->BroadcastNotification(kXNotificationSystemUI, 0);
+    emulator_->kernel_state()->xam_state()->is_xam_dialog_present_.store(false);
+  });
+}
+
 void EmulatorWindow::ToggleGuideDialog() {
+  if (community_dialog_) {
+    community_dialog_->Dismiss();
+    return;
+  }
   if (guide_dialog_) {
     guide_dialog_->Dismiss();
     return;
@@ -2513,6 +2555,15 @@ void EmulatorWindow::ToggleGuideDialog() {
   blades.push_back(
       {gamertag,
        {
+           {"Xbox Live Party", [this]() { OpenCommunityDialog(); },
+            []() -> std::string {
+              auto& party = kernel::NexiaParty::Get();
+              const size_t members = party.Members().size();
+              if (members) {
+                return std::to_string(members);
+              }
+              return party.Invites().empty() ? std::string() : "Invited";
+            }},
            {"Friends", [this]() { ToggleFriendsDialog(); }, {}},
            {"Messages", [this]() { ToggleTextMessagesDialog(); },
             [message_count]() { return message_count(false); }},
@@ -2789,10 +2840,11 @@ void EmulatorWindow::SwitchTitle() {
   if (!xam) {
     return;
   }
-  const auto [host_path, launch_path] = xam->ResolveLaunchTarget();
+  auto [host_path, launch_path] = xam->ResolveLaunchTarget();
   XELOGI("Switching title in place to {} '{}'", xe::path_to_utf8(host_path),
          launch_path);
   emulator_->TerminateTitle(cvars::title_switch_clear_handles);
+  host_path = kernel::xam::ApplyHubJoinUpdate(host_path);
   xam->loader_data().host_path = xe::path_to_utf8(host_path);
   xam->loader_data().launch_path = launch_path;
   const X_STATUS result = RunTitle(host_path);

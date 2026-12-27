@@ -11,12 +11,14 @@
 #define XENIA_KERNEL_XLIVEAPI_H_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <future>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <thread>
 #include <unordered_set>
@@ -25,6 +27,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/kernel/upnp.h"
 #include "xenia/kernel/util/net_utils.h"
+#include "xenia/kernel/util/nexia_party.h"
 #include "xenia/kernel/util/nexia_transport.h"
 #include "xenia/kernel/util/xuid_handles.h"
 #include "xenia/kernel/xam/user_settings.h"
@@ -457,7 +460,8 @@ class XLiveAPI {
   const std::vector<std::unique_ptr<SessionObjectJSON>> SessionSearch(
       XGI_SESSION_SEARCH* data, uint32_t num_users);
 
-  bool SessionPropertiesSet(uint64_t session_id, const uint64_t xuid);
+  bool SessionPropertiesSet(uint64_t session_id, const uint64_t xuid,
+                            bool* removed_from_hub = nullptr);
 
   const std::vector<xam::Property> SessionPropertiesGet(uint64_t session_id);
 
@@ -507,6 +511,10 @@ class XLiveAPI {
     uint64_t inviter_xuid = 0;
     uint64_t session_id = 0;
     uint32_t title_id = 0;
+    std::string gamertag;
+    std::string title_name;
+    std::string title_update;
+    std::string title_update_hash;
   };
 
   // Queue an invite on the hub for each invitee (online xuids).
@@ -543,6 +551,13 @@ class XLiveAPI {
   bool SetUsersSettings(user_settingids_map settings);
 
   user_settings_map GetUsersSettings(user_settingids_map settings);
+
+  std::optional<PartyStatus> PartyRequest(const std::string& route);
+
+  bool UploadGamerpic(uint64_t online_xuid, const std::vector<uint8_t>& png);
+
+  std::map<uint64_t, std::vector<uint8_t>> GetHubGamerpics(
+      const std::set<uint64_t>& xuids);
 
   std::vector<uint8_t> GetUserGamerpicTile(uint64_t xuid, bool small_tile);
 
@@ -815,6 +830,17 @@ class XLiveAPI {
   std::atomic<uint32_t> counts_revision_{0};
 
   std::map<uint32_t, std::vector<uint8_t>> cached_gamerpics = {};
+
+  struct GamerpicHash {
+    std::string hash;
+    std::chrono::steady_clock::time_point checked;
+  };
+
+  bool RequestGamerpicHashes(const std::set<uint64_t>& xuids);
+  std::string GetKnownGamerpicHash(uint64_t xuid);
+
+  std::mutex gamerpic_hashes_mutex_;
+  std::map<uint64_t, GamerpicHash> gamerpic_hashes_ = {};
 
   std::unique_ptr<HTTPResponseObjectJSON> Get(const std::string endpoint,
                                               const uint32_t timeout = 0);

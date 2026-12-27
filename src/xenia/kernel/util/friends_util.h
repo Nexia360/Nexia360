@@ -40,9 +40,6 @@ std::set<uint64_t> LoadProfileFriends(uint64_t owner_xuid, FriendsDB* db);
 // Gamerpic tile for a friend, cached in friends.sqlite.
 //
 //  - we are offline    -> whatever the database has, even if empty
-//  - friend is offline -> the cached tile; only fetched if nothing is cached
-//  - friend is online  -> fetched from the hub, and the database is updated
-//                         when the tile actually differs
 //
 // Only rows that exist (real friends) are written; a lookup for somebody who
 // is not a friend still downloads, it just is not cached.

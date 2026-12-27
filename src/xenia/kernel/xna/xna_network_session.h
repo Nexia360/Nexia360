@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace xe {
@@ -54,6 +55,8 @@ uint32_t XnaSessionUpdate(uint32_t handle, const uint8_t* records, size_t size,
                           uint32_t buffer_total, std::vector<uint8_t>* events,
                           uint32_t* needed);
 void XnaSessionDestroy(uint32_t handle);
+
+std::vector<std::string> XnaSessionRemoteGamertags();
 
 }  // namespace xna
 }  // namespace kernel

@@ -10,6 +10,11 @@
 #ifndef XENIA_KERNEL_XSESSION_H_
 #define XENIA_KERNEL_XSESSION_H_
 
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <set>
+
 #include "xenia/base/byte_order.h"
 #include "xenia/kernel/json/session_object_json.h"
 #include "xenia/kernel/util/xlast.h"
@@ -347,6 +352,19 @@ class XSession : public XObject {
     return members_size;
   }
 
+  std::set<uint64_t> GetActiveMemberXUIDs() const {
+    std::set<uint64_t> xuids;
+    std::lock_guard<std::mutex> members_lock(members_mutex_);
+    for (const auto* members : {&local_members_, &remote_members_}) {
+      for (const auto& [xuid, member] : *members) {
+        if (!member.IsZombie()) {
+          xuids.insert(xuid);
+        }
+      }
+    }
+    return xuids;
+  }
+
   const bool IsCreated() const {
     return (state_ & STATE_FLAGS_CREATED) == STATE_FLAGS_CREATED;
   }
@@ -399,6 +417,14 @@ class XSession : public XObject {
     return live_properties_;
   };
 
+  void MarkRemovedFromHub(uint64_t session_id) {
+    hub_removed_session_id_ = session_id;
+  }
+
+  bool IsRemovedFromHub() const {
+    return session_id_ && hub_removed_session_id_ == session_id_;
+  }
+
  private:
   void PrintSessionDetails();
   void PrintSessionType(SessionFlags flags);
@@ -441,10 +467,12 @@ class XSession : public XObject {
 
   // uint64_t migrated_session_id_;
   uint64_t session_id_ = 0;
+  std::atomic<uint64_t> hub_removed_session_id_{0};
   uint32_t state_ = 0;
 
   XSESSION_LOCAL_DETAILS local_details_{};
 
+  mutable std::mutex members_mutex_;
   std::map<uint64_t, XSESSION_MEMBER> local_members_{};
   std::map<uint64_t, XSESSION_MEMBER> remote_members_{};
 

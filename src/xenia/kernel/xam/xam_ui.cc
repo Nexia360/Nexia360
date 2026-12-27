@@ -25,6 +25,7 @@
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/friends_util.h"
+#include "xenia/kernel/util/nexia_party.h"
 #include "xenia/kernel/util/played_db.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/util/title_update_manager.h"
@@ -792,9 +793,10 @@ dword_result_t XamShowPartyUI_entry(dword_t user_index) {
     return X_ERROR_ACCESS_DENIED;
   }
 
-  return X_ERROR_FUNCTION_FAILED;
+  return NexiaParty::Get().OpenPanel() ? X_ERROR_SUCCESS
+                                       : X_ERROR_FUNCTION_FAILED;
 }
-DECLARE_XAM_EXPORT1(XamShowPartyUI, kUI, kStub);
+DECLARE_XAM_EXPORT1(XamShowPartyUI, kUI, kImplemented);
 
 // XamSetDashContext / XamGetDashContext live in xam_info.cc.
 
@@ -2845,6 +2847,8 @@ namespace {
 std::mutex hub_join_mutex;
 uint32_t hub_join_title = 0;
 uint64_t hub_join_inviter = 0;
+std::string hub_join_update;
+constexpr uint64_t kNoUpdateTag = 1;
 
 // "TU-23", "TU 23", "tu23" and "23" are one update.
 std::string UpdateKey(std::string label) {
@@ -2929,16 +2933,11 @@ bool StartHubJoin(uint64_t inviter_xuid, uint32_t title_id,
   if (!target.ok || !inviter_xuid) {
     return false;
   }
-  if (auto* updates = kernel_state()->emulator()->title_update_manager()) {
-    // No update is an empty selection (the global content tree).
-    updates->SetActive(title_id, target.update_id == util::kNoTitleUpdateId
-                                     ? std::string()
-                                     : target.update_id);
-  }
   {
     std::lock_guard<std::mutex> lock(hub_join_mutex);
     hub_join_title = title_id;
     hub_join_inviter = inviter_xuid;
+    hub_join_update = target.update_id;
   }
   XELOGI("HubJoin: launching {:08X} ({}) with {} to join {:016X}", title_id,
          target.title_name, target.update_id, inviter_xuid);
@@ -2946,9 +2945,87 @@ bool StartHubJoin(uint64_t inviter_xuid, uint32_t title_id,
     std::lock_guard<std::mutex> lock(hub_join_mutex);
     hub_join_title = 0;
     hub_join_inviter = 0;
+    hub_join_update.clear();
     return false;
   }
   return true;
+}
+
+std::filesystem::path ApplyHubJoinUpdate(const std::filesystem::path& path) {
+  uint32_t title_id = 0;
+  std::string update_id;
+  {
+    std::lock_guard<std::mutex> lock(hub_join_mutex);
+    title_id = hub_join_title;
+    update_id = std::exchange(hub_join_update, {});
+  }
+  auto* updates = kernel_state()->emulator()->title_update_manager();
+  if (update_id.empty() || !updates) {
+    return path;
+  }
+  updates->SetActive(title_id, update_id == util::kNoTitleUpdateId
+                                   ? std::string()
+                                   : update_id);
+  return updates->RelocateContentPath(title_id, path);
+}
+
+static uint64_t UpdateTagFromHash(const std::string& hash) {
+  return hash.size() >= 16
+             ? xe::string_util::from_string<uint64_t>(hash.substr(0, 16), true)
+             : 0;
+}
+
+uint64_t ActiveUpdateTag(uint32_t title_id) {
+  auto* updates = kernel_state()->emulator()->title_update_manager();
+  if (!updates) {
+    return 0;
+  }
+  const std::string active = updates->GetActive(title_id);
+  if (active.empty() || active == util::kNoTitleUpdateId) {
+    return kNoUpdateTag;
+  }
+  updates->EnsureHashes(title_id);
+  for (const auto& entry : updates->List(title_id)) {
+    if (entry.id == active) {
+      return UpdateTagFromHash(entry.hash);
+    }
+  }
+  return 0;
+}
+
+std::string JoinWithUpdateTag(uint64_t inviter_xuid, uint32_t title_id,
+                              uint64_t update_tag) {
+  std::string update;
+  std::string hash;
+  if (update_tag != kNoUpdateTag) {
+    const HubJoinTarget game = FindHubJoinTarget(title_id, "", "");
+    if (!game.ok) {
+      return game.reason;
+    }
+    auto* updates = kernel_state()->emulator()->title_update_manager();
+    if (updates) {
+      updates->EnsureHashes(title_id);
+      for (const auto& entry : updates->List(title_id)) {
+        if (updates->IsInstalled(title_id, entry.id) &&
+            UpdateTagFromHash(entry.hash) == update_tag) {
+          update = entry.version;
+          hash = entry.hash;
+          break;
+        }
+      }
+    }
+    if (hash.empty()) {
+      return "You don't have their title update for this game.";
+    }
+  }
+
+  const HubJoinTarget target = FindHubJoinTarget(title_id, update, hash);
+  if (!target.ok) {
+    return target.reason;
+  }
+  return StartHubJoin(inviter_xuid, title_id, update, hash)
+             ? std::string()
+             : std::string("The game could not be started.");
 }
 
 bool TakePendingHubJoin(uint32_t title_id, uint64_t* out_inviter) {

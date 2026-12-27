@@ -50,6 +50,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/util/friends_util.h"
+#include "xenia/kernel/util/nexia_party.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/xam_private.h"
@@ -1442,32 +1443,33 @@ bool AnswerNexiaHub(XHttpHandle* request, const std::string& verb,
   // and the app gets that path.
   if (route == "gamerpic") {
     static std::mutex gamerpic_mutex;
-    static std::map<uint64_t, std::pair<uint32_t, uint32_t>> gamerpics;
+    struct GuestTile {
+      uint32_t address;
+      uint32_t size;
+      uint64_t serial;
+    };
+    static std::map<uint64_t, GuestTile> gamerpics;
     const uint64_t xuid = params.Xuid("xuid");
     std::pair<uint32_t, uint32_t> found = {0, 0};
-    if (xuid) {
-      {
+    auto* profile = kernel_state()->xam_state()->GetUserProfile(uint32_t(0));
+    if (xuid && profile) {
+      const std::vector<uint8_t> tile =
+          GetFriendGamerpic(profile->xuid(), xuid, false);
+      if (!tile.empty()) {
+        auto* memory = kernel_state()->memory();
+        const uint32_t size = static_cast<uint32_t>(tile.size());
         std::lock_guard<std::mutex> lock(gamerpic_mutex);
-        if (auto it = gamerpics.find(xuid); it != gamerpics.end()) {
-          found = it->second;
-        }
-      }
-      auto* profile = kernel_state()->xam_state()->GetUserProfile(uint32_t(0));
-      if (!found.first && profile) {
-        const std::vector<uint8_t> tile =
-            GetFriendGamerpic(profile->xuid(), xuid, false);
-        if (!tile.empty()) {
-          const uint32_t size = static_cast<uint32_t>(tile.size());
-          const uint32_t address =
-              kernel_state()->memory()->SystemHeapAlloc(size);
-          if (address) {
-            std::memcpy(
-                kernel_state()->memory()->TranslateVirtual<uint8_t*>(address),
-                tile.data(), size);
-            found = {address, size};
-            std::lock_guard<std::mutex> lock(gamerpic_mutex);
-            gamerpics[xuid] = found;
-          }
+        if (auto it = gamerpics.find(xuid);
+            it != gamerpics.end() && it->second.size == size &&
+            memory->SystemHeapSerial(it->second.address) == it->second.serial &&
+            std::memcmp(memory->TranslateVirtual<uint8_t*>(it->second.address),
+                        tile.data(), size) == 0) {
+          found = {it->second.address, size};
+        } else if (const uint32_t address = memory->SystemHeapAlloc(size)) {
+          std::memcpy(memory->TranslateVirtual<uint8_t*>(address), tile.data(),
+                      size);
+          found = {address, size};
+          gamerpics[xuid] = {address, size, memory->SystemHeapSerial(address)};
         }
       }
     }
@@ -1717,6 +1719,24 @@ bool AnswerNexiaHub(XHttpHandle* request, const std::string& verb,
            clip.size(), result);
     return true;
   }
+  if (route == "party" || route == "party/voice") {
+    auto& party = NexiaParty::Get();
+    if (route == "party/voice") {
+      party.SetVoice(params.Get("on") == "1");
+    }
+    std::string body =
+        fmt::format("{{\"voice\":\"{}\",\"members\":[", party.VoiceState());
+    bool first = true;
+    for (const auto& member : party.Members()) {
+      body += fmt::format(
+          "{}{{\"xuid\":\"{:016X}\",\"inVoice\":{},\"talking\":{}}}",
+          first ? "" : ",", member.xuid, member.in_voice, member.talking);
+      first = false;
+    }
+    body += "]}";
+    AnswerWith(request, 200, "OK", body);
+    return true;
+  }
   if (route == "voice/play") {
     const uint64_t xuid = params.Xuid("xuid");
     const std::string id = params.Get("id");
@@ -1908,6 +1928,13 @@ bool Perform(XHttpHandle* request) {
       }
       if (lowered.find("negotiate") != std::string::npos) {
         request->auth_schemes |= XHTTP_AUTH_SCHEME_NEGOTIATE;
+      }
+    }
+    if (hub_url && request->status_code == 200) {
+      static const std::regex kPartyChange(
+          "/party/(create|join|leave|kick|ban)(/|\\?|$)");
+      if (std::regex_search(url, kPartyChange)) {
+        NexiaParty::Get().Refresh(kernel_state()->GetXboxLiveAPI());
       }
     }
     counters.responses_received = counters.responses_received + 1;

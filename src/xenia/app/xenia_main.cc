@@ -37,8 +37,10 @@
 #include "xenia/debug/ui/debug_window.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
+#include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/util/net_utils.h"
 #include "xenia/kernel/xam/xam_module.h"
+#include "xenia/kernel/xam/xam_private.h"
 #include "xenia/ui/file_picker.h"
 #include "xenia/ui/imgui_host_notification.h"
 #include "xenia/ui/window.h"
@@ -841,9 +843,11 @@ void EmulatorApp::EmulatorThread() {
   emulator_->on_session_change.AddListener(
       [this](const xe::kernel::XSESSION_INFO* session_info, uint32_t party_size,
              uint32_t party_max, uint64_t host_xuid) {
-        discord::DiscordPresence::UpdateSession(emulator_->title_id(),
-                                                session_info, party_size,
-                                                party_max, host_xuid);
+        discord::DiscordPresence::UpdateSession(
+            emulator_->title_id(), session_info, party_size, party_max,
+            host_xuid,
+            session_info ? kernel::xam::ActiveUpdateTag(emulator_->title_id())
+                         : 0);
       });
 
   discord::DiscordPresence::SetJoinRequestHandler(
@@ -855,17 +859,35 @@ void EmulatorApp::EmulatorThread() {
           });
         };
 
-        if (invite.title_id != emulator_->title_id()) {
-          show_notification("User is playing a different game.");
-          return;
-        }
-
         const uint32_t user_index = cvars::discord_presence_user_index;
         kernel::xam::UserProfile* profile =
             emulator_->kernel_state()->xam_state()->GetUserProfile(user_index);
 
         if (!profile) {
           show_notification("User not logged in.");
+          return;
+        }
+
+        const uint32_t running_title = emulator_->title_id();
+        const uint32_t invite_title = invite.title_id;
+        const uint64_t update_tag = invite.xuid_invitee;
+        const bool same_title = invite_title == running_title;
+
+        if (!same_title &&
+            (!update_tag ||
+             (running_title && running_title != kernel::kDashboardID))) {
+          show_notification("User is playing a different game.");
+          return;
+        }
+
+        if (!same_title ||
+            (update_tag &&
+             update_tag != kernel::xam::ActiveUpdateTag(running_title))) {
+          const std::string error = kernel::xam::JoinWithUpdateTag(
+              invite.xuid_inviter, invite_title, update_tag);
+          if (!error.empty()) {
+            show_notification(error);
+          }
           return;
         }
 

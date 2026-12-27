@@ -94,8 +94,8 @@ X64Emitter::X64Emitter(X64Backend* backend, XbyakAllocator* allocator)
       allocator_(allocator) {
   if (!cpu_.has(Xbyak::util::Cpu::tAVX)) {
     xe::FatalError(
-        "Your CPU does not support AVX, which is required by Xenia. See the "
-        "FAQ for system requirements at https://xenia.jp");
+        "Your CPU does not support AVX, which is required by Nexia. See "
+        "https://github.com/Nexia360/Nexia360 for more information.");
     return;
   }
 
@@ -2249,7 +2249,7 @@ void X64Emitter::HandleStackpointOverflowError(ppc::PPCContext* context) {
   // todo: show lr in message?
   xe::FatalError(
       "Overflowed stackpoints! Please report this error for this title to "
-      "Xenia developers.");
+      "Nexia developers.");
 }
 
 void X64Emitter::PushStackpoint() {

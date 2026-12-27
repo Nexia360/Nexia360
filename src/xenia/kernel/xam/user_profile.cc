@@ -9,6 +9,9 @@
 
 #include "xenia/kernel/xam/user_profile.h"
 
+#include <thread>
+#include <utility>
+
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
@@ -166,8 +169,16 @@ void UserProfile::WriteProfileIcon(XTileType tile_type,
     package->SetThumbnail(icon_data);
   }
 
-  profile_images_.insert_or_assign(
-      tile_type, std::vector<uint8_t>(icon_data.begin(), icon_data.end()));
+  std::vector<uint8_t> image(icon_data.begin(), icon_data.end());
+  profile_images_.insert_or_assign(tile_type, image);
+
+  auto* xbox_live_api = kernel_state()->GetXboxLiveAPI();
+  if (tile_type == XTileType::kGamerTile && xbox_live_api) {
+    std::thread([xbox_live_api, online_xuid = GetOnlineXUID(),
+                 image = std::move(image)]() {
+      xbox_live_api->UploadGamerpic(online_xuid, image);
+    }).detach();
+  }
 }
 
 std::vector<uint8_t> UserProfile::LoadGpd(const uint32_t title_id) {
@@ -250,8 +261,8 @@ std::optional<object_ref<XSession>> UserProfile::FindValidInviteSession() {
 
   for (const auto& session : GetOwnedSessions()) {
     if (session->IsHost() && session->IsCreated() &&
-        session->IsXboxLiveSession() && session->IsInvitesEnabled() &&
-        session->GetMembersCount()) {
+        session->IsXboxLiveSession() && !session->IsRemovedFromHub() &&
+        session->IsInvitesEnabled() && session->GetMembersCount()) {
       if (session->IsJoinInProgressEnabled()) {
         valid_session = session;
       } else if (!session->IsSessionStarted() || session->IsSessionEnded()) {

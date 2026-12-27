@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -64,6 +65,11 @@ class VoiceChat {
 
   // Drop anything still queued from PlayPcmMessage.
   void StopPcmMessage();
+
+  void PlayPartyPcm(uint64_t speaker, const int16_t* samples, size_t count);
+  void ClearPartyPcm();
+  void ClearPartyPcm(uint64_t speaker);
+  void SetGameCaptureMuted(bool muted) { game_capture_muted_ = muted; }
 
   static std::vector<std::string> EnumerateMics();
   static std::vector<std::string> EnumerateOutputs();
@@ -137,6 +143,13 @@ class VoiceChat {
   // own voice traffic cannot truncate it. Mixed into the output in
   // FillPlayback. No priming: the whole recording is already here.
   std::deque<int16_t> message_pcm_;
+
+  struct PartyStream {
+    std::deque<int16_t> pcm;
+    bool primed = false;
+  };
+  std::map<uint64_t, PartyStream> party_streams_;
+  std::atomic<bool> game_capture_muted_{false};
 };
 
 }  // namespace sdl

@@ -30,6 +30,7 @@
 #include "xenia/kernel/xam/user_tracker.h"
 #include "xenia/kernel/xam/xdbf/gpd_info.h"
 #include "xenia/kernel/xna/xna_avatar.h"
+#include "xenia/kernel/xna/xna_network_session.h"
 #include "xenia/ui/imgui_host_notification.h"
 
 DECLARE_int32(discord_presence_user_index);
@@ -1849,6 +1850,61 @@ void UserTracker::CleanupOwnedSessions(uint64_t xuid) const {
   }
 }
 
+std::vector<std::string> UserTracker::GetPlayingWith(UserProfile* user) {
+  std::set<uint64_t> xuids;
+  for (const auto& session : user->GetOwnedSessions()) {
+    if (session->IsCreated() && !session->IsDeleted()) {
+      xuids.merge(session->GetActiveMemberXUIDs());
+    }
+  }
+  xuids.erase(user->xuid());
+  xuids.erase(user->GetOnlineXUID());
+
+  std::vector<std::string> gamertags =
+      xe::kernel::xna::XnaSessionRemoteGamertags();
+
+  std::lock_guard<std::mutex> lock(playing_with_mutex_);
+  if (xuids != playing_with_xuids_) {
+    auto* live = kernel_state()->GetXboxLiveAPI();
+    auto* db = kernel_state()->xam_state()->friends_db();
+
+    std::map<uint64_t, std::string> resolved;
+    for (const uint64_t xuid : xuids) {
+      const auto known = playing_with_gamertags_.find(xuid);
+      if (known != playing_with_gamertags_.end()) {
+        resolved[xuid] = known->second;
+        continue;
+      }
+
+      std::string gamertag;
+      if (live->IsConnectedToServer()) {
+        const auto player = live->FindPlayerByXuid(xuid);
+        if (player->XUID().get() == xuid) {
+          gamertag = player->Gamertag();
+        }
+      }
+      if (gamertag.empty() && db && db->is_open()) {
+        if (const auto seen = db->GetSeenPlayer(xuid)) {
+          gamertag = seen->gamertag;
+        }
+      }
+      if (!gamertag.empty()) {
+        resolved[xuid] = gamertag;
+      }
+    }
+
+    playing_with_gamertags_ = std::move(resolved);
+    playing_with_xuids_ = std::move(xuids);
+  }
+
+  for (const auto& [xuid, gamertag] : playing_with_gamertags_) {
+    if (std::ranges::find(gamertags, gamertag) == gamertags.end()) {
+      gamertags.push_back(gamertag);
+    }
+  }
+  return gamertags;
+}
+
 // Should periodic maintenance be per-user or all users?
 void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
   if (!kernel_state()->emulator()->is_title_open()) {
@@ -1908,9 +1964,9 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
   const uint32_t user_index =
       kernel_state()->xam_state()->GetUserIndexAssignedToProfileFromXUID(xuid);
 
-  // Discord invites
-  if (cvars::discord && cvars::discord_presence_user_index == user_index &&
-      HasOwnedSessions(xuid)) {
+  if (cvars::discord && cvars::discord_presence_user_index == user_index) {
+    xe::discord::DiscordPresence::UpdatePlayers(GetPlayingWith(user));
+
     const auto valid_session = user->FindValidInviteSession();
 
     if (valid_session.has_value()) {
@@ -2051,11 +2107,32 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
     // XInviteGetAcceptedInfo path.
     if (user->IsLiveEnabled()) {
       const auto invites = xbox_live_api->InviteDrain(user->GetOnlineXUID());
+      bool accepted = false;
 
       for (const auto& invite : invites) {
-        // An invite into a different game cannot be accepted from here; the
-        // guest would have to launch that title first.
-        if (invite.title_id && invite.title_id != kernel_state()->title_id()) {
+        // An invite can arrive from someone who is not on our friends list, so
+        // fall back to the raw xuid rather than showing an empty name.
+        const auto inviter_friend =
+            kernel_state()->friends_manager()->GetFriend(user->xuid(),
+                                                         invite.inviter_xuid);
+
+        const std::string inviter_name =
+            inviter_friend.has_value()
+                ? std::string(inviter_friend.value().Gamertag)
+            : !invite.gamertag.empty()
+                ? invite.gamertag
+                : fmt::format("{:016X}", invite.inviter_xuid);
+
+        if (accepted || (invite.title_id &&
+                         invite.title_id != kernel_state()->title_id())) {
+          GameInvite waiting;
+          waiting.inviter = invite.inviter_xuid;
+          waiting.gamertag = inviter_name;
+          waiting.title_id = invite.title_id;
+          waiting.game = invite.title_name;
+          waiting.update = invite.title_update;
+          waiting.update_hash = invite.title_update_hash;
+          NexiaParty::Get().AddGameInvite(std::move(waiting));
           continue;
         }
 
@@ -2071,17 +2148,6 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
             kernel_state()->xam_state()->GetUserIndexAssignedToProfileFromXUID(
                 user->xuid());
 
-        // An invite can arrive from someone who is not on our friends list, so
-        // fall back to the raw xuid rather than showing an empty name.
-        const auto inviter_friend =
-            kernel_state()->friends_manager()->GetFriend(user->xuid(),
-                                                         invite.inviter_xuid);
-
-        const std::string inviter_name =
-            inviter_friend.has_value()
-                ? std::string(inviter_friend.value().Gamertag)
-                : fmt::format("{:016X}", invite.inviter_xuid);
-
         show_notification("Game Invite",
                           fmt::format("{} invited you to a game", inviter_name),
                           invited_user_index);
@@ -2089,9 +2155,7 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
         kernel_state()->BroadcastNotification(kXNotificationLiveInviteAccepted,
                                               invited_user_index);
 
-        // Only one pending invite fits in the profile; drop the rest rather
-        // than overwrite the one the guest is about to read.
-        break;
+        accepted = true;
       }
     }
   }
@@ -2109,14 +2173,18 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
       // 3. Check if session has live features we don't want to POST properties
       // for offline session.
       if (session->IsHost() && session->IsCreated() &&
-          session->IsXboxLiveSession()) {
+          session->IsXboxLiveSession() && !session->IsRemovedFromHub()) {
         if (session->GetCachedLiveProperties() == user->properties_) {
           continue;
         }
 
-        if (xbox_live_api->SessionPropertiesSet(session->GetSessionID(),
-                                                user->xuid())) {
+        const uint64_t session_id = session->GetSessionID();
+        bool removed_from_hub = false;
+        if (xbox_live_api->SessionPropertiesSet(session_id, user->xuid(),
+                                                &removed_from_hub)) {
           session->CacheLiveProperties(user->properties_);
+        } else if (removed_from_hub) {
+          session->MarkRemovedFromHub(session_id);
         }
       }
     }

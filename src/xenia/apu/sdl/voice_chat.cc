@@ -798,6 +798,7 @@ void VoiceChat::Stop() {
     std::fill(std::begin(capture_ring_), std::end(capture_ring_),
               static_cast<int16_t>(0));
     playback_pcm_.clear();
+    party_streams_.clear();
   }
   running_ = false;
   XELOGD("VoiceChat: stopped");
@@ -858,10 +859,35 @@ size_t VoiceChat::ReadCapturePcm(int16_t* out, size_t max_samples) {
     capture_read_ = hi;
   }
   const size_t n = std::min(max_samples, kPage);
+  if (game_capture_muted_) {
+    std::fill(out, out + n, static_cast<int16_t>(0));
+    return n;
+  }
   for (size_t i = 0; i < n; ++i) {
     out[i] = capture_ring_[(capture_read_ + i) % kCaptureRing];
   }
   return n;
+}
+
+void VoiceChat::PlayPartyPcm(uint64_t speaker, const int16_t* samples,
+                             size_t count) {
+  constexpr size_t kMaxPartySamples = kSampleRate * 3 / 10;
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  auto& pcm = party_streams_[speaker].pcm;
+  pcm.insert(pcm.end(), samples, samples + count);
+  if (pcm.size() > kMaxPartySamples) {
+    pcm.erase(pcm.begin(), pcm.begin() + (pcm.size() - kMaxPartySamples));
+  }
+}
+
+void VoiceChat::ClearPartyPcm() {
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  party_streams_.clear();
+}
+
+void VoiceChat::ClearPartyPcm(uint64_t speaker) {
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  party_streams_.erase(speaker);
 }
 
 void VoiceChat::PlayPcmMessage(const int16_t* samples, size_t count) {
@@ -960,6 +986,26 @@ void VoiceChat::FillPlayback(int16_t* out, size_t count) {
 
   if (playback_pcm_.empty()) {
     playback_primed_ = false;
+  }
+
+  constexpr size_t kPartyPrimeSamples = kSampleRate * 8 / 100;
+  for (auto& [speaker, stream] : party_streams_) {
+    if (stream.pcm.size() >= kPartyPrimeSamples) {
+      stream.primed = true;
+    }
+    if (!stream.primed) {
+      continue;
+    }
+    const size_t party_avail = std::min(count, stream.pcm.size());
+    for (size_t i = 0; i < party_avail; ++i) {
+      const int32_t mixed =
+          static_cast<int32_t>(out[i]) + static_cast<int32_t>(stream.pcm[i]);
+      out[i] = static_cast<int16_t>(std::clamp(mixed, -32768, 32767));
+    }
+    stream.pcm.erase(stream.pcm.begin(), stream.pcm.begin() + party_avail);
+    if (stream.pcm.empty()) {
+      stream.primed = false;
+    }
   }
 
   if (message_pcm_.empty()) {

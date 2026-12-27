@@ -194,6 +194,12 @@ class UserTracker {
   std::set<uint64_t> tracked_xuids_;
   mutable std::mutex tracked_xuids_mutex_;
 
+  std::vector<std::string> GetPlayingWith(UserProfile* user);
+
+  std::mutex playing_with_mutex_;
+  std::set<uint64_t> playing_with_xuids_;
+  std::map<uint64_t, std::string> playing_with_gamertags_;
+
   const std::chrono::seconds periodic_maintenance_interval_ = 5s;
   std::atomic<bool> backend_avalability_ = false;
   // The mode we dropped to Systemlink FROM when a heartbeat failed, restored

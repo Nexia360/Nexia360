@@ -40,6 +40,7 @@ namespace app {
 
 class ConsoleSettingsDialog;
 class ContentListDialog;
+class CommunityDialog;
 class GuideDialog;
 class MessagesDialog;
 class RecentTitlesDialog;
@@ -152,6 +153,7 @@ class EmulatorWindow {
   void OpenMousehookConfig();
   // The global menu on the Guide button.
   void ToggleGuideDialog();
+  void OpenCommunityDialog();
   void ToggleProfilesConfigDialog();
   void ToggleGamerpicBrowserDialog();
   // Opens it unless it is already up (the dashboard Profile app's Gamer
@@ -538,6 +540,7 @@ class EmulatorWindow {
   XuiSceneDialog* xui_scene_dialog_ = nullptr;
   RecentTitlesDialog* recent_titles_dialog_ = nullptr;
   GuideDialog* guide_dialog_ = nullptr;
+  CommunityDialog* community_dialog_ = nullptr;
 
   // The thread waiting out the boot animation, and the flag that calls it
   // off. Shared, because the thread outlives the window's interest in it.

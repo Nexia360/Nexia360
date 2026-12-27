@@ -30,6 +30,8 @@ extern "C" {
 #include "third_party/FFmpeg/libavutil/base64.h"
 }
 
+#include "third_party/crypto/TinySHA1.hpp"
+
 #include "xenia/base/cvar.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/firewall.h"
@@ -122,6 +124,7 @@ XLiveAPI::~XLiveAPI() {
   // either goes away.
   StopQoSWorker();
   StopMessageNotifications();
+  NexiaParty::Get().Stop();
   transport_.Stop();
 
   // TODO(Adrian): Cleanup libcurl multiplexing handles.
@@ -1405,10 +1408,19 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::RegisterPlayer(
     }
   }
 
+  NexiaParty::Get().Refresh(this);
+
   // The friend list goes up after registering, so the hub's record of this
   // player carries it from the start (dash Friends, friends of friends).
   if (user_profile->IsLiveEnabled()) {
-    std::thread([this, xuid]() { PublishFriendList(xuid); }).detach();
+    const auto tile = user_profile->GetProfileIcon(xam::XTileType::kGamerTile);
+    std::vector<uint8_t> gamerpic(tile.begin(), tile.end());
+
+    std::thread([this, xuid, registered_xuid,
+                 gamerpic = std::move(gamerpic)]() {
+      PublishFriendList(xuid);
+      UploadGamerpic(registered_xuid, gamerpic);
+    }).detach();
   }
 
   // Advertise our net-protocol version if the hub supports the in-packet tag.
@@ -2939,6 +2951,18 @@ MessageCounts XLiveAPI::GetMessageCounts(uint64_t xuid) {
     counts.voice = doc["voice"].GetUint();
   }
 
+  std::map<std::string, std::string> party_invites;
+  if (doc.HasMember("partyInvites") && doc["partyInvites"].IsArray()) {
+    for (const auto& invite : doc["partyInvites"].GetArray()) {
+      if (invite.IsObject() && invite.HasMember("id") &&
+          invite["id"].IsString() && invite.HasMember("from") &&
+          invite["from"].IsString()) {
+        party_invites[invite["id"].GetString()] = invite["from"].GetString();
+      }
+    }
+  }
+  NexiaParty::Get().SetInvites(std::move(party_invites));
+
   return counts;
 }
 
@@ -3591,7 +3615,8 @@ void XLiveAPI::XSessionCreate(uint64_t sessionId, XGI_SESSION_CREATE* data) {
 const std::set<uint32_t> default_system_matchmaking_properties = {
     XPROPERTY_GAMER_PUID, XPROPERTY_GAMER_HOSTNAME};
 
-bool XLiveAPI::SessionPropertiesSet(uint64_t session_id, uint64_t xuid) {
+bool XLiveAPI::SessionPropertiesSet(uint64_t session_id, uint64_t xuid,
+                                    bool* removed_from_hub) {
   std::string endpoint =
       BuildEndpoint(fmt::format("title/{:08X}/sessions/{:016x}/properties",
                                 kernel_state()->title_id(), session_id));
@@ -3713,6 +3738,13 @@ bool XLiveAPI::SessionPropertiesSet(uint64_t session_id, uint64_t xuid) {
       reinterpret_cast<const uint8_t*>(properties_seralized.c_str());
 
   std::unique_ptr<HTTPResponseObjectJSON> response = Post(endpoint, post_data);
+
+  if (removed_from_hub &&
+      response->StatusCode() == HTTP_STATUS_CODE::HTTP_NOT_FOUND) {
+    *removed_from_hub = true;
+    XELOGI("Session {:016X} is no longer on the hub", session_id);
+    return false;
+  }
 
   if (response->StatusCode() != HTTP_STATUS_CODE::HTTP_CREATED) {
     XELOGE("SessionPropertiesAdd error message: {}", response->Message());
@@ -4115,6 +4147,16 @@ std::vector<XLiveAPI::InviteRecord> XLiveAPI::InviteDrain(
           entry["titleId"].GetString(), true);
     }
 
+    const auto text = [&entry](const char* name) {
+      return entry.HasMember(name) && entry[name].IsString()
+                 ? std::string(entry[name].GetString())
+                 : std::string();
+    };
+    invite.gamertag = text("gamertag");
+    invite.title_name = text("titleName");
+    invite.title_update = text("titleUpdate");
+    invite.title_update_hash = text("titleUpdateHash");
+
     if (invite.inviter_xuid && invite.session_id) {
       invites.push_back(invite);
     }
@@ -4501,8 +4543,349 @@ user_settings_map XLiveAPI::GetUsersSettings(user_settingids_map settings) {
   return result->Settings();
 }
 
+std::optional<PartyStatus> XLiveAPI::PartyRequest(const std::string& route) {
+  PartyStatus status;
+  status.outcome = "signedout";
+
+  KernelState* state = kernel_state();
+  if (!state || !state->xam_state()) {
+    return std::nullopt;
+  }
+  const auto profile = state->xam_state()->GetUserProfile(uint32_t(0));
+  status.self = profile ? profile->GetOnlineXUID() : 0;
+
+  const std::string token = hub_session_token();
+  if (!status.self || token.size() < 16 ||
+      string_util::from_string<uint64_t>(token.substr(0, 16), true) !=
+          status.self) {
+    return status;
+  }
+
+  CURL* curl_handle = curl_easy_init();
+  if (!curl_handle) {
+    return std::nullopt;
+  }
+
+  response_data chunk = {};
+  const std::string endpoint = BuildEndpoint("party/" + route);
+  curl_slist* headers = nullptr;
+  headers = curl_slist_append(headers, "Accept: application/json");
+  headers = curl_slist_append(headers, ("X-Nexia-Session: " + token).c_str());
+
+  curl_easy_setopt(curl_handle, CURLOPT_URL, endpoint.c_str());
+  curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, NexiaUserAgent());
+  curl_easy_setopt(curl_handle, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl_handle, CURLOPT_CONNECTTIMEOUT, 3L);
+  curl_easy_setopt(curl_handle, CURLOPT_TIMEOUT, 5L);
+  curl_easy_setopt(curl_handle, CURLOPT_WRITEFUNCTION, callback);
+  curl_easy_setopt(curl_handle, CURLOPT_WRITEDATA,
+                   reinterpret_cast<void*>(&chunk));
+
+  const CURLcode result = curl_easy_perform(curl_handle);
+  curl_easy_getinfo(curl_handle, CURLINFO_RESPONSE_CODE, &chunk.http_code);
+  curl_easy_cleanup(curl_handle);
+  curl_slist_free_all(headers);
+
+  const std::string body =
+      chunk.response ? std::string(chunk.response, chunk.size) : std::string();
+  free(chunk.response);
+
+  if (result != CURLE_OK || chunk.http_code != HTTP_STATUS_CODE::HTTP_OK) {
+    return std::nullopt;
+  }
+
+  Document doc;
+  doc.Parse(body.c_str());
+  if (doc.HasParseError() || !doc.IsObject()) {
+    return std::nullopt;
+  }
+
+  const auto text = [](const Value& object, const char* name) {
+    const auto it = object.FindMember(name);
+    return it != object.MemberEnd() && it->value.IsString()
+               ? std::string(it->value.GetString())
+               : std::string();
+  };
+
+  const auto number = [](const Value& object, const char* name) {
+    const auto it = object.FindMember(name);
+    return it != object.MemberEnd() && it->value.IsUint() ? it->value.GetUint()
+                                                          : 0u;
+  };
+  const auto flag = [](const Value& object, const char* name) {
+    const auto it = object.FindMember(name);
+    return it != object.MemberEnd() && it->value.IsBool() &&
+           it->value.GetBool();
+  };
+  const auto read_party = [&](const Value& object, PartyInfo* info) {
+    info->id = text(object, "id");
+    info->name = text(object, "name");
+    info->owner =
+        string_util::from_string<uint64_t>(text(object, "owner"), true);
+    info->max = std::max(number(object, "max"), 1u);
+    info->invite_only = flag(object, "inviteOnly");
+    info->invited = flag(object, "invited");
+    const auto members = object.FindMember("members");
+    if (members == object.MemberEnd() || !members->value.IsArray()) {
+      return;
+    }
+    for (const auto& entry : members->value.GetArray()) {
+      if (!entry.IsObject()) {
+        continue;
+      }
+      PartyMember member;
+      member.xuid =
+          string_util::from_string<uint64_t>(text(entry, "xuid"), true);
+      member.gamertag = text(entry, "gamertag");
+      member.game = text(entry, "game");
+      member.title_id = number(entry, "titleId");
+      if (member.xuid) {
+        info->members.push_back(std::move(member));
+      }
+    }
+  };
+
+  status.outcome = text(doc, "outcome");
+  status.signed_in = status.outcome != "signedout";
+  status.notice = text(doc, "notice");
+
+  const auto party = doc.FindMember("party");
+  if (party != doc.MemberEnd() && party->value.IsObject()) {
+    read_party(party->value, &status);
+  }
+  const auto parties = doc.FindMember("parties");
+  if (parties != doc.MemberEnd() && parties->value.IsArray()) {
+    for (const auto& entry : parties->value.GetArray()) {
+      if (entry.IsObject()) {
+        read_party(entry, &status.parties.emplace_back());
+      }
+    }
+  }
+  return status;
+}
+
+static std::string HashGamerpic(const std::vector<uint8_t>& png) {
+  uint8_t digest[20] = {};
+  sha1::SHA1 sha;
+  sha.processBytes(png.data(), png.size());
+  sha.finalize(digest);
+
+  std::string hash;
+  for (const uint8_t byte : digest) {
+    hash += fmt::format("{:02x}", byte);
+  }
+  return hash;
+}
+
+bool XLiveAPI::RequestGamerpicHashes(const std::set<uint64_t>& xuids) {
+  Document doc;
+  doc.SetObject();
+
+  Value xuid_array(kArrayType);
+  for (const uint64_t xuid : xuids) {
+    const std::string xuid_str = fmt::format("{:016X}", xuid);
+    xuid_array.PushBack(Value(xuid_str.c_str(), doc.GetAllocator()).Move(),
+                        doc.GetAllocator());
+  }
+  doc.AddMember("xuids", xuid_array, doc.GetAllocator());
+
+  rapidjson::StringBuffer buffer;
+  Writer<rapidjson::StringBuffer> writer(buffer);
+  doc.Accept(writer);
+
+  std::unique_ptr<HTTPResponseObjectJSON> response =
+      Post(BuildEndpoint("players/gamerpichashes"),
+           reinterpret_cast<const uint8_t*>(buffer.GetString()));
+
+  if ((response->StatusCode() != HTTP_STATUS_CODE::HTTP_CREATED &&
+       response->StatusCode() != HTTP_STATUS_CODE::HTTP_OK) ||
+      !response->RawResponse().response) {
+    return false;
+  }
+
+  Document result;
+  result.Parse(response->RawResponse().response);
+
+  if (!result.IsArray()) {
+    return false;
+  }
+
+  std::map<uint64_t, std::string> hashes = {};
+  for (const auto& entry : result.GetArray()) {
+    if (!entry.IsObject() || !entry.HasMember("xuid") ||
+        !entry["xuid"].IsString() || !entry.HasMember("hash") ||
+        !entry["hash"].IsString()) {
+      continue;
+    }
+    hashes[string_util::from_string<uint64_t>(
+        entry["xuid"].GetString(), true)] = entry["hash"].GetString();
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(gamerpic_hashes_mutex_);
+  for (const uint64_t xuid : xuids) {
+    const auto it = hashes.find(xuid);
+    gamerpic_hashes_[xuid] = {it != hashes.end() ? it->second : std::string(),
+                              now};
+  }
+  return true;
+}
+
+std::string XLiveAPI::GetKnownGamerpicHash(uint64_t xuid) {
+  std::lock_guard<std::mutex> lock(gamerpic_hashes_mutex_);
+  const auto it = gamerpic_hashes_.find(xuid);
+  return it != gamerpic_hashes_.end() ? it->second.hash : std::string();
+}
+
+std::map<uint64_t, std::vector<uint8_t>> XLiveAPI::GetHubGamerpics(
+    const std::set<uint64_t>& xuids) {
+  std::map<uint64_t, std::vector<uint8_t>> gamerpics = {};
+
+  if (!IsConnectedToServer()) {
+    return gamerpics;
+  }
+
+  constexpr auto kHashLifetime = std::chrono::seconds(60);
+
+  std::set<uint64_t> unchecked = {};
+  {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(gamerpic_hashes_mutex_);
+    for (const uint64_t xuid : xuids) {
+      const auto it = gamerpic_hashes_.find(xuid);
+      if (xuid && (it == gamerpic_hashes_.end() ||
+                   now - it->second.checked > kHashLifetime)) {
+        unchecked.insert(xuid);
+      }
+    }
+  }
+
+  if (!unchecked.empty()) {
+    RequestGamerpicHashes(unchecked);
+  }
+
+  auto* friends_db = kernel_state()->xam_state()->friends_db();
+  const bool has_db = friends_db && friends_db->is_open();
+
+  std::vector<uint64_t> mismatched = {};
+  std::vector<std::string> urls = {};
+
+  for (const uint64_t xuid : xuids) {
+    const std::string hash = GetKnownGamerpicHash(xuid);
+    if (hash.empty()) {
+      continue;
+    }
+
+    if (has_db) {
+      auto seen = friends_db->GetSeenPlayer(xuid);
+      if (seen.has_value() && !seen->gamerpic.empty() &&
+          HashGamerpic(seen->gamerpic) == hash) {
+        gamerpics[xuid] = std::move(seen->gamerpic);
+        continue;
+      }
+    }
+
+    mismatched.push_back(xuid);
+    urls.push_back(
+        BuildEndpoint(fmt::format("players/gamerpic/{:016X}", xuid)));
+  }
+
+  if (mismatched.empty()) {
+    return gamerpics;
+  }
+
+  const auto responses = GetMulti(urls, 5);
+  if (responses.size() != mismatched.size()) {
+    return gamerpics;
+  }
+
+  for (size_t i = 0; i < mismatched.size(); i++) {
+    const auto& raw = responses[i].RawResponse();
+    if (raw.http_code != HTTP_STATUS_CODE::HTTP_OK || !raw.response) {
+      continue;
+    }
+
+    const uint64_t xuid = mismatched[i];
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(raw.response);
+    std::vector<uint8_t> png(data, data + raw.size);
+
+    if (HashGamerpic(png) != GetKnownGamerpicHash(xuid)) {
+      XELOGW("Gamerpic for {:016X} does not match the hub's hash", xuid);
+      continue;
+    }
+
+    if (has_db) {
+      const auto seen = friends_db->GetSeenPlayer(xuid);
+      friends_db->SetSeenPlayerGamerpic(
+          xuid, seen.has_value() ? seen->gamerpic_key : std::string(), png,
+          seen.has_value() ? seen->gamerpic_small : std::vector<uint8_t>());
+    }
+
+    gamerpics[xuid] = std::move(png);
+  }
+
+  return gamerpics;
+}
+
+bool XLiveAPI::UploadGamerpic(uint64_t online_xuid,
+                              const std::vector<uint8_t>& png) {
+  if (!online_xuid || png.empty() || !IsConnectedToServer()) {
+    return false;
+  }
+
+  const std::string hash = HashGamerpic(png);
+  if (RequestGamerpicHashes({online_xuid}) &&
+      GetKnownGamerpicHash(online_xuid) == hash) {
+    return true;
+  }
+
+  const int png_size = static_cast<int>(png.size());
+  const int encoded_size = AV_BASE64_SIZE(png_size);
+  std::vector<char> encoded(encoded_size);
+
+  if (!av_base64_encode(encoded.data(), encoded_size, png.data(), png_size)) {
+    return false;
+  }
+
+  Document doc;
+  doc.SetObject();
+
+  const std::string xuid_str = fmt::format("{:016X}", online_xuid);
+  const std::string gamerpic(encoded.data());
+
+  doc.AddMember("xuid", xuid_str, doc.GetAllocator());
+  doc.AddMember("gamerpic", gamerpic, doc.GetAllocator());
+
+  rapidjson::StringBuffer buffer;
+  Writer<rapidjson::StringBuffer> writer(buffer);
+  doc.Accept(writer);
+
+  std::unique_ptr<HTTPResponseObjectJSON> response =
+      Post(BuildEndpoint("players/gamerpic"),
+           reinterpret_cast<const uint8_t*>(buffer.GetString()));
+
+  if (response->StatusCode() != HTTP_STATUS_CODE::HTTP_CREATED &&
+      response->StatusCode() != HTTP_STATUS_CODE::HTTP_OK) {
+    XELOGE("UploadGamerpic error message: {}", response->Message());
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(gamerpic_hashes_mutex_);
+  gamerpic_hashes_[online_xuid] = {hash, std::chrono::steady_clock::now()};
+
+  return true;
+}
+
 std::vector<uint8_t> XLiveAPI::GetUserGamerpicTile(uint64_t xuid,
                                                    bool small_tile) {
+  if (!small_tile) {
+    auto hub_gamerpics = GetHubGamerpics({xuid});
+    if (const auto it = hub_gamerpics.find(xuid); it != hub_gamerpics.end()) {
+      return std::move(it->second);
+    }
+  }
+
   user_settingids_map settings_ids = {};
 
   settings_ids[xuid][xe::kernel::kDashboardID].push_back(
@@ -4730,6 +5113,19 @@ std::future<std::vector<uint8_t>> XLiveAPI::DownloadGamerpicTileAsync(
 
 std::map<uint64_t, std::vector<uint8_t>> XLiveAPI::GetMultiGamerpicsFromXUIDs(
     std::set<uint64_t> xuids, bool fsmall) {
+  std::map<uint64_t, std::vector<uint8_t>> gamerpics = {};
+
+  if (!fsmall) {
+    gamerpics = GetHubGamerpics(xuids);
+    for (const auto& [xuid, gamerpic] : gamerpics) {
+      xuids.erase(xuid);
+    }
+  }
+
+  if (xuids.empty()) {
+    return gamerpics;
+  }
+
   user_settingids_map remote_user_setting_ids = {};
 
   for (const auto& xuid : xuids) {
@@ -4769,8 +5165,6 @@ std::map<uint64_t, std::vector<uint8_t>> XLiveAPI::GetMultiGamerpicsFromXUIDs(
   }
 
   const auto gamerpics_data = GetMultiGamerpics(cdn_parts);
-
-  std::map<uint64_t, std::vector<uint8_t>> gamerpics = {};
 
   for (const auto& [xuid, tile_id] : remote_users_tile) {
     if (gamerpics_data.contains(tile_id)) {

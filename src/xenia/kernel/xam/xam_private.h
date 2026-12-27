@@ -11,6 +11,7 @@
 #define XENIA_KERNEL_XAM_XAM_PRIVATE_H_
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -114,6 +115,10 @@ HubJoinTarget FindHubJoinTarget(uint32_t title_id, const std::string& update,
 // be accepted once the game listens. False when it cannot start.
 bool StartHubJoin(uint64_t inviter_xuid, uint32_t title_id,
                   const std::string& update, const std::string& hash);
+std::filesystem::path ApplyHubJoinUpdate(const std::filesystem::path& path);
+uint64_t ActiveUpdateTag(uint32_t title_id);
+std::string JoinWithUpdateTag(uint64_t inviter_xuid, uint32_t title_id,
+                              uint64_t update_tag);
 // The join waiting for this title, taken once (KernelState hands it to the
 // game's first Live listener as an accepted invite).
 bool TakePendingHubJoin(uint32_t title_id, uint64_t* out_inviter);

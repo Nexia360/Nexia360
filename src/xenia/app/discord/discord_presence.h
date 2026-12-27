@@ -10,7 +10,9 @@
 #ifndef XENIA_DISCORD_DISCORD_PRESENCE_H_
 #define XENIA_DISCORD_DISCORD_PRESENCE_H_
 
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "xenia/kernel/xnet.h"
 
@@ -27,7 +29,8 @@ class DiscordPresence {
   static void UpdateSession(uint32_t title_id,
                             const kernel::XSESSION_INFO* session_info,
                             uint32_t party_size, uint32_t party_max,
-                            uint64_t host_xuid);
+                            uint64_t host_xuid, uint64_t update_tag);
+  static void UpdatePlayers(const std::vector<std::string>& gamertags);
   static std::optional<kernel::X_INVITE_INFO> DecodeJoinSecret(
       const std::string join_secret);
   static void SetJoinRequestHandler(
@@ -44,7 +47,10 @@ class DiscordPresence {
 
  private:
   static void UpdatePresence();
+  static std::string BuildState();
 
+  inline static std::mutex mutex_;
+  inline static std::vector<std::string> players_;
   inline static bool initialized_ = false;
   inline static std::string current_details_;
   inline static std::string current_state_;

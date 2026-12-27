@@ -1493,6 +1493,22 @@ void XnaSessionDestroy(uint32_t handle) {
   XELOGI("[xna] network session {}: destroyed", handle);
 }
 
+std::vector<std::string> XnaSessionRemoteGamertags() {
+  std::vector<std::string> gamertags;
+  std::lock_guard<std::mutex> lock(sessions_mutex);
+  for (const auto& [handle, session] : sessions) {
+    if (session->ended) {
+      continue;
+    }
+    for (const auto& gamer : session->gamers) {
+      if (gamer.machine != session->machine && !gamer.gamertag.empty()) {
+        gamertags.push_back(gamer.gamertag);
+      }
+    }
+  }
+  return gamertags;
+}
+
 }  // namespace xna
 }  // namespace kernel
 }  // namespace xe

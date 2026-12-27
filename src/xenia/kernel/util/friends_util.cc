@@ -156,9 +156,16 @@ std::vector<uint8_t> GetFriendGamerpic(uint64_t owner_xuid,
     return cached;
   }
 
-  // A friend who is not online cannot have changed their picture in a way we
-  // would see, so the cache stands. Only refetch when there is nothing cached
-  // at all.
+  std::vector<uint8_t> downloaded;
+  if (!small_tile) {
+    auto hub_gamerpics =
+        kernel_state()->GetXboxLiveAPI()->GetHubGamerpics({friend_xuid});
+    if (const auto it = hub_gamerpics.find(friend_xuid);
+        it != hub_gamerpics.end()) {
+      downloaded = std::move(it->second);
+    }
+  }
+
   bool friend_online = false;
   if (auto* friends_manager =
           xam_state ? xam_state->friends_manager() : nullptr) {
@@ -169,12 +176,14 @@ std::vector<uint8_t> GetFriendGamerpic(uint64_t owner_xuid,
     }
   }
 
-  if (!friend_online && !cached.empty()) {
-    return cached;
-  }
+  if (downloaded.empty()) {
+    if (!friend_online && !cached.empty()) {
+      return cached;
+    }
 
-  const auto downloaded = kernel_state()->GetXboxLiveAPI()->GetUserGamerpicTile(
-      friend_xuid, small_tile);
+    downloaded = kernel_state()->GetXboxLiveAPI()->GetUserGamerpicTile(
+        friend_xuid, small_tile);
+  }
 
   // A failed download must not overwrite what we had, and must not write an
   // empty blob that would later be mistaken for a cached picture.

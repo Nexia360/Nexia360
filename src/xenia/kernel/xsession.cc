@@ -403,6 +403,7 @@ X_RESULT XSession::JoinSession(XGI_SESSION_MANAGE* data) {
 
     members[member->OnlineXUID] = member->IsPrivate();
 
+    std::lock_guard<std::mutex> members_lock(members_mutex_);
     if (join_local) {
       local_members_.emplace(member->OnlineXUID, *member);
     } else {
@@ -519,6 +520,7 @@ X_RESULT XSession::LeaveSession(XGI_SESSION_MANAGE* data) {
 
     // Keep arbitrated session members for stats reporting
     if (is_arbitrated) {
+      std::lock_guard<std::mutex> members_lock(members_mutex_);
       member->SetZombie();
     }
 
@@ -530,10 +532,13 @@ X_RESULT XSession::LeaveSession(XGI_SESSION_MANAGE* data) {
 
       const xe::be<uint64_t> xuid_online = member->OnlineXUID;
 
-      if (leave_local) {
-        removed = local_members_.erase(xuid_online);
-      } else {
-        removed = remote_members_.erase(xuid_online);
+      {
+        std::lock_guard<std::mutex> members_lock(members_mutex_);
+        if (leave_local) {
+          removed = local_members_.erase(xuid_online);
+        } else {
+          removed = remote_members_.erase(xuid_online);
+        }
       }
 
       assert_true(removed);
