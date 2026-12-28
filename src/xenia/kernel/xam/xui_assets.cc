@@ -1183,6 +1183,11 @@ bool ExtractFlashModule(const std::filesystem::path& image_path,
   return false;
 }
 
+uint32_t XexFileVersion(const std::filesystem::path& path) {
+  std::vector<uint8_t> data;
+  return ReadWholeFile(path, &data) ? XexVersionOf(data) : 0;
+}
+
 AssetInstallReport ExtractFlashFiles(const std::filesystem::path& image_path,
                                      const std::filesystem::path& out_dir) {
   AssetInstallReport report;

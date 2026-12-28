@@ -16,6 +16,8 @@
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xenumerator.h"
 #include "xenia/kernel/xthread.h"
+#include "xenia/vfs/entry.h"
+#include "xenia/vfs/virtual_file_system.h"
 #include "xenia/xbox.h"
 
 #include "third_party/fmt/include/fmt/format.h"
@@ -789,36 +791,50 @@ pointer_result_t XamGetLanguageLocaleFallbackString_entry(dword_t language) {
 }
 DECLARE_XAM_EXPORT1(XamGetLanguageLocaleFallbackString, kNone, kImplemented);
 
+size_t TypefaceSize(const std::string_view name) {
+  const auto entry = kernel_state()->file_system()->ResolvePath(
+      fmt::format("media:\\{}", name));
+  return entry ? entry->size() : 0;
+}
+
+std::u16string LanguageTypeface(XLanguage language) {
+  constexpr size_t kLargestPatch = 0x80000;
+  const bool simplified = TypefaceSize("XenonSCLatin.xtt") != 0;
+  switch (language) {
+    case XLanguage::kJapanese:
+    case XLanguage::kKorean:
+      if (TypefaceSize("UI\\XboxJK.xtt")) {
+        return u"file://media:/UI/XboxJK.xtt";
+      }
+      return u"file://media:/xenonjklatin.xtt";
+    case XLanguage::kSChinese:
+      if (simplified) {
+        return u"file://media:/XenonSCLatin.xtt";
+      }
+      [[fallthrough]];
+    case XLanguage::kTChinese: {
+      if (TypefaceSize("UI\\XboxTC.xtt")) {
+        return u"file://media:/UI/XboxTC.xtt";
+      }
+      const XLanguage console = xeGetLanguage(true);
+      const bool chinese =
+          console == XLanguage::kSChinese || console == XLanguage::kTChinese;
+      const bool complete = TypefaceSize("xenonclatin.xtt") > kLargestPatch;
+      if (simplified && !(chinese && complete)) {
+        return u"file://media:/XenonSCLatin.xtt";
+      }
+      return u"file://media:/xenonclatin.xtt";
+    }
+    default:
+      return u"file://media:/SegoeXbox-Light.xtt";
+  }
+}
+
 dword_result_t XamGetLanguageTypeface_entry(dword_t language,
                                             dword_t buffer_size,
                                             dword_t buffer) {
-  std::u16string path{};
-
-  switch (static_cast<XLanguage>(language.value())) {
-    case XLanguage::kJapanese:
-    case XLanguage::kKorean:
-      // Japanese/Korean Latin face.
-      path = u"file://media:/xenonjklatin.xtt";
-      break;
-    case XLanguage::kSChinese:
-    case XLanguage::kTChinese:
-      // Both Chinese variants use the Convection Chinese-Latin face. The
-      // dashboard also registers this as the CJK/symbol fallback for Latin
-      // languages (via XamGetLanguageTypeface(kSChinese)), and it carries the
-      // symbol glyphs the 24 KB Segoe face lacks -- e.g. the gamerscore "G".
-      // Pointing kSChinese at the non-shipped XenonSCLatin.xtt broke that
-      // fallback and rendered the G as tofu.
-      path = u"file://media:/xenonclatin.xtt";
-      break;
-    default:
-      // Latin scripts (English and the Western/European languages). The old
-      // code fell all non-Chinese languages through to the Japanese/Korean
-      // face, which made the dashboard render Western text in the wrong font.
-      // The dashboard's real Latin body font is Segoe Xbox Light (XUI names it
-      // "Segoe Light").
-      path = u"file://media:/SegoeXbox-Light.xtt";
-      break;
-  }
+  const std::u16string path =
+      LanguageTypeface(static_cast<XLanguage>(language.value()));
   xe::string_util::copy_and_swap_truncating(
       kernel_state()->memory()->TranslateVirtual<char16_t*>(buffer), path,
       path.size() + 1);

@@ -965,9 +965,18 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Post(std::string endpoint,
   curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, NexiaUserAgent());
   curl_easy_setopt(curl_handle, CURLOPT_POSTFIELDS, data);
 
+  const std::string token = hub_session_token();
+  if (!token.empty() && endpoint.starts_with(GetApiAddress())) {
+    headers =
+        curl_slist_append(headers, ("X-Nexia-Session: " + token).c_str());
+  }
+
   if (data_size > 0) {
     curl_easy_setopt(curl_handle, CURLOPT_POSTFIELDSIZE_LARGE,
                      (curl_off_t)data_size);
+    if (headers) {
+      curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headers);
+    }
   } else {
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = curl_slist_append(headers, "Accept: application/json");
@@ -3440,6 +3449,92 @@ std::unique_ptr<LeaderboardObjectJSON> XLiveAPI::LeaderboardsFind(
   leaderboards = response->Deserialize<LeaderboardObjectJSON>();
 
   return leaderboards;
+}
+
+std::unique_ptr<LeaderboardObjectJSON> XLiveAPI::LeaderboardsEnumerate(
+    uint32_t title_id, X_STATS_ENUMERATOR_TYPE type, uint64_t pivot,
+    uint32_t rows, std::span<const X_USER_STATS_SPEC> specs) {
+  rapidjson::StringBuffer buffer;
+  PrettyWriter<rapidjson::StringBuffer> writer(buffer);
+
+  writer.StartObject();
+  writer.String("titleId");
+  writer.String(fmt::format("{:08x}", title_id));
+
+  writer.String("by");
+  switch (type) {
+    case X_STATS_ENUMERATOR_TYPE::XUID:
+      writer.String("xuid");
+      writer.String("pivot");
+      writer.String(fmt::format("{:016X}", pivot));
+      break;
+    case X_STATS_ENUMERATOR_TYPE::BY_RATING:
+      writer.String("rating");
+      writer.String("pivot");
+      writer.String(fmt::format("{}", static_cast<int64_t>(pivot)));
+      break;
+    default:
+      writer.String("rank");
+      writer.String("pivot");
+      writer.String(fmt::format("{}", pivot));
+      break;
+  }
+
+  writer.String("rows");
+  writer.Uint(rows);
+
+  writer.String("queries");
+  writer.StartArray();
+  for (const auto& spec : specs) {
+    writer.StartObject();
+    writer.String("id");
+    writer.Uint(spec.view_id);
+    writer.String("statisticIds");
+    writer.StartArray();
+    const uint32_t num_column_ids = std::min<uint32_t>(
+        spec.num_column_ids, X_USER_STATS_ATTRIBUTES_IN_SPEC);
+    for (uint32_t i = 0; i < num_column_ids; i++) {
+      writer.Uint(spec.column_ids[i]);
+    }
+    writer.EndArray();
+    writer.EndObject();
+  }
+  writer.EndArray();
+  writer.EndObject();
+
+  std::unique_ptr<HTTPResponseObjectJSON> response =
+      Post(BuildEndpoint("leaderboards/enumerate"),
+           reinterpret_cast<const uint8_t*>(buffer.GetString()));
+
+  if (response->StatusCode() != HTTP_STATUS_CODE::HTTP_CREATED) {
+    XELOGE("LeaderboardsEnumerate error message: {}", response->Message());
+    return std::make_unique<LeaderboardObjectJSON>();
+  }
+
+  return response->Deserialize<LeaderboardObjectJSON>();
+}
+
+bool XLiveAPI::LeaderboardReset(uint32_t view_id) {
+  rapidjson::StringBuffer buffer;
+  PrettyWriter<rapidjson::StringBuffer> writer(buffer);
+
+  writer.StartObject();
+  writer.String("titleId");
+  writer.String(fmt::format("{:08x}", kernel_state()->title_id()));
+  writer.String("id");
+  writer.Uint(view_id);
+  writer.EndObject();
+
+  std::unique_ptr<HTTPResponseObjectJSON> response =
+      Post(BuildEndpoint("leaderboards/reset"),
+           reinterpret_cast<const uint8_t*>(buffer.GetString()));
+
+  if (response->StatusCode() != HTTP_STATUS_CODE::HTTP_CREATED) {
+    XELOGE("LeaderboardReset error message: {}", response->Message());
+    return false;
+  }
+
+  return true;
 }
 
 void XLiveAPI::DeleteSession(uint64_t sessionId) {

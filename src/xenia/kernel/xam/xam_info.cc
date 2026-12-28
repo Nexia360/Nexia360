@@ -49,6 +49,7 @@
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xam/xam_ui_new.h"
+#include "xenia/kernel/xam/xam_uri.h"
 #include "xenia/kernel/xam/xui_assets.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
@@ -1034,8 +1035,87 @@ void ReloadForLaunch() {
 
 namespace {
 
+bool ResolveDashboardPage(const std::string& launch_path, std::string* page) {
+  if (launch_path.find(':') == std::string::npos ||
+      launch_path.find_first_of("\\/") != std::string::npos) {
+    return false;
+  }
+  UriResolution resolved;
+  if (XFAILED(ResolveUri(launch_path, true, false, &resolved)) ||
+      !resolved.has_title_id || resolved.title_id != kDashboardID) {
+    return false;
+  }
+  *page = resolved.args;
+  return true;
+}
+
+bool IsReturnRecordFor(const std::vector<uint8_t>& data,
+                       const std::string& launch_path) {
+  constexpr size_t kCommandOffset = 0x04;
+  constexpr size_t kUriOffset = 0x0C;
+  if (data.size() <= kUriOffset ||
+      !xe::load_and_swap<uint32_t>(data.data() + kCommandOffset)) {
+    return false;
+  }
+  const char* uri = reinterpret_cast<const char*>(data.data() + kUriOffset);
+  return std::string(uri, strnlen(uri, data.size() - kUriOffset)) ==
+         launch_path;
+}
+
+void LaunchDashboardPage(const std::string& launch_path,
+                         const std::string& page, uint32_t flags) {
+  auto xam = kernel_state()->GetKernelModule<XamModule>("xam.xex");
+  auto& loader_data = xam->loader_data();
+
+  if (kernel_state()->title_id() == kDashboardID) {
+    XELOGE("XamLoaderLaunchTitle: the dashboard goes to '{}'", page);
+    loader_data.launch_data = BuildNavigateLaunchData(page, 0);
+    kernel_state()->BroadcastNotification(
+        kXNotificationSystemStorageDevicesChanged, 0);
+    kernel_state()->BroadcastNotification(kXNotificationSystemPushBackURI,
+                                          kLaunchCommandNavigateToUri);
+    return;
+  }
+
+  std::error_code ec;
+  std::filesystem::path dashboard = xe::to_path(loader_data.dashboard_path);
+  if (loader_data.dashboard_path.empty() ||
+      loader_data.dashboard_path == loader_data.host_path ||
+      !std::filesystem::exists(dashboard, ec)) {
+    dashboard = xe::filesystem::GetDashboardFolder() / "dash.xex";
+  }
+  if (!std::filesystem::exists(dashboard, ec)) {
+    XELOGE("XamLoaderLaunchTitle: no dashboard installed to show '{}'", page);
+    kernel_state()->TerminateTitle();
+    return;
+  }
+
+  RecordLaunchOrigin();
+  loader_data.host_path = xe::path_to_utf8(dashboard);
+  loader_data.launch_path = xe::path_to_utf8(dashboard.filename());
+  loader_data.launch_flags = flags;
+  const bool returned = IsReturnRecordFor(loader_data.launch_data, launch_path);
+  if (!returned) {
+    loader_data.launch_data = BuildNavigateLaunchData(page, 0);
+  }
+  loader_data.command_line.clear();
+  XELOGE(
+      "XamLoaderLaunchTitle: back to the dashboard at {} for '{}' ({} record, "
+      "command {:02X})",
+      loader_data.host_path, page, returned ? "its own" : "new",
+      xe::load_and_swap<uint32_t>(loader_data.launch_data.data() + 0x04));
+  xam->SaveLoaderData();
+  ReloadForLaunch();
+}
+
 void LaunchTitle(const std::string& launch_path, const std::string& mount_path,
                  const std::string& cmd_line, uint32_t flags) {
+  std::string page;
+  if (ResolveDashboardPage(launch_path, &page)) {
+    LaunchDashboardPage(launch_path, page, flags);
+    return;
+  }
+
   RecordLaunchOrigin();
   auto xam = kernel_state()->GetKernelModule<XamModule>("xam.xex");
   auto& loader_data = xam->loader_data();

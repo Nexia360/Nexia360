@@ -713,7 +713,18 @@ X_HRESULT XgiApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
       XGI_XUSER_STATS_RESET* data =
           reinterpret_cast<XGI_XUSER_STATS_RESET*>(buffer);
 
-      return X_E_SUCCESS;
+      if (!kernel_state()->xam_state()->user_tracker()->LoggedInToLive()) {
+        return X_ONLINE_E_LOGON_NOT_LOGGED_ON;
+      }
+
+      if (data->user_index != 0) {
+        XELOGW("XUserResetStatsView: only the first player can be reset");
+        return X_E_FAIL;
+      }
+
+      return kernel_state()->GetXboxLiveAPI()->LeaderboardReset(data->view_id)
+                 ? X_E_SUCCESS
+                 : X_E_FAIL;
     }
     case 0x000B0019: {
       assert_true(!buffer_length ||

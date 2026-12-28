@@ -90,6 +90,12 @@ else()
   message(WARNING
     "No console XNA runtime at ${XE_XNA_CONSOLE_DIR} - XNA titles will not launch from this build")
 endif()
+file(GLOB XE_SYSTEM_FONTS CONFIGURE_DEPENDS
+     ${PROJECT_SOURCE_DIR}/assets/system_font/*.xtt)
+foreach(system_font IN LISTS XE_SYSTEM_FONTS)
+  get_filename_component(font_name ${system_font} NAME)
+  list(APPEND XE_XNA_PAYLOAD_ENTRIES fonts/${font_name}=${system_font})
+endforeach()
 string(JOIN "," XE_XNA_PAYLOAD_FILES ${XE_XNA_PAYLOAD_ENTRIES})
 
 find_program(XE_DOTNET_EXECUTABLE dotnet)
@@ -111,7 +117,7 @@ if(XE_DOTNET_EXECUTABLE AND EXISTS ${XE_XNA_HOST_CSPROJ})
             -P ${XE_XNA_PAYLOAD_SCRIPT}
     DEPENDS ${XE_XNA_MANAGED_SOURCES} ${XE_XNA_HOST_CSPROJ}
             ${XE_XNA_MANAGED_DIR}/lib/Mono.Cecil.dll ${XE_XNA_PAYLOAD_SCRIPT}
-            ${XE_XNA_CONSOLE_FILES}
+            ${XE_XNA_CONSOLE_FILES} ${XE_SYSTEM_FONTS}
     COMMENT "Publishing Nexia.Xna.Host ${XE_XNA_HOST_VERSION} and embedding it"
     VERBATIM
   )

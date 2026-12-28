@@ -8,11 +8,31 @@
  */
 
 #include "xenia/kernel/json/leaderboard_object_json.h"
+
+#include <cmath>
+
 #include "xenia/emulator.h"
 #include "xenia/kernel/util/shim_utils.h"
 
 namespace xe {
 namespace kernel {
+namespace {
+const char* StatMethodName(uint16_t aggregation_type) {
+  switch (static_cast<xam::AggregationType>(aggregation_type)) {
+    case xam::AggregationType::kLast:
+      return "set";
+    case xam::AggregationType::kMax:
+      return "max";
+    case xam::AggregationType::kSum:
+      return "sum";
+    case xam::AggregationType::kMin:
+      return "min";
+    default:
+      return nullptr;
+  }
+}
+}  // namespace
+
 LeaderboardObjectJSON::LeaderboardObjectJSON()
     : stats_({}), read_results_({}) {}
 
@@ -60,14 +80,20 @@ bool LeaderboardObjectJSON::Deserialize(const rapidjson::Value& obj) {
         kernel_state()->emulator()->game_info_database()->GetStatsView(view_id);
 
     const uint32_t rows_address =
-        kernel_memory()->SystemHeapAlloc(sizeof(X_USER_STATS_ROW) * rows_count);
+        rows_count ? kernel_memory()->SystemHeapAlloc(sizeof(X_USER_STATS_ROW) *
+                                                      rows_count)
+                   : 0;
 
     X_USER_STATS_ROW* rows_ptr =
         kernel_memory()->TranslateVirtual<X_USER_STATS_ROW*>(rows_address);
 
     view_ptr.view_id = view_id;
     view_ptr.rows_ptr = rows_address;
-    view_ptr.total_view_rows = rows_count;
+    const auto total = view.FindMember("total");
+    view_ptr.total_view_rows =
+        total != view.MemberEnd() && total->value.IsUint()
+            ? total->value.GetUint()
+            : rows_count;
     view_ptr.num_rows = rows_count;
 
     for (uint32_t row_index = 0; const auto& player : players) {
@@ -93,13 +119,21 @@ bool LeaderboardObjectJSON::Deserialize(const rapidjson::Value& obj) {
       // If rank or i64Rating is 0 then gamer is not in leaderboard.
 
       // xam::RankAttributeId
-      row_ptr.rank = row_index + 1;
+      const auto rank = player.FindMember("rank");
+      row_ptr.rank = rank != player.MemberEnd() && rank->value.IsUint()
+                         ? rank->value.GetUint()
+                         : row_index + 1;
 
       // 58410A3B provides data in a custom format for i64Rating therefore,
       // placeholder data is interpreted as corrupted.
 
       // xam::RatingAttributeId
-      row_ptr.i64Rating = 1;
+      const auto rating = player.FindMember("rating");
+      row_ptr.i64Rating =
+          rating != player.MemberEnd() && rating->value.IsString()
+              ? static_cast<uint64_t>(xe::string_util::from_string<int64_t>(
+                    rating->value.GetString()))
+              : 1;
 
       // In such case request system attributes Rank, i64Rating and Gamertag.
       // 545107FC, 454108D4, 58410A57, 584108FF, 41560834 do not use columns.
@@ -230,6 +264,10 @@ bool LeaderboardObjectJSON::Serialize(
         XELOGI("Flush Stats: TrueSkill View ID: {:08X}", view_id);
       }
 
+      const auto spa_stats_view =
+          kernel_state()->emulator()->game_info_database()->GetStatsView(
+              view_id);
+
       writer->String(leaderboard_id);
       writer->StartObject();
 
@@ -262,12 +300,17 @@ bool LeaderboardObjectJSON::Serialize(
           case xam::X_USER_DATA_TYPE::DATETIME:
           case xam::X_USER_DATA_TYPE::INT64: {
             writer->String("value");
-            writer->Uint64(property.get_data()->data.s64);
+            writer->Int64(property.get_data()->data.s64);
           } break;
-          case xam::X_USER_DATA_TYPE::FLOAT:
-          case xam::X_USER_DATA_TYPE::DOUBLE: {
+          case xam::X_USER_DATA_TYPE::FLOAT: {
+            const float value = property.get_data()->data.f32;
             writer->String("value");
-            writer->Double(property.get_data()->data.f64);
+            writer->Double(std::isfinite(value) ? value : 0.0);
+          } break;
+          case xam::X_USER_DATA_TYPE::DOUBLE: {
+            const double value = property.get_data()->data.f64;
+            writer->String("value");
+            writer->Double(std::isfinite(value) ? value : 0.0);
           } break;
           case xam::X_USER_DATA_TYPE::UNSET:
           case xam::X_USER_DATA_TYPE::WSTRING:
@@ -276,6 +319,25 @@ bool LeaderboardObjectJSON::Serialize(
             XELOGW("Unsupported stat type for write {}",
                    static_cast<uint32_t>(property.get_data()->type));
             break;
+        }
+
+        if (spa_stats_view.has_value()) {
+          writer->String("columns");
+          writer->StartArray();
+          for (const auto& column :
+               spa_stats_view.value().shared_view.column_entries) {
+            const char* method = StatMethodName(column.aggregation_type);
+            if (column.property_id != property_id || !method) {
+              continue;
+            }
+            writer->StartObject();
+            writer->String("id");
+            writer->Uint(column.attribute_id);
+            writer->String("method");
+            writer->String(method);
+            writer->EndObject();
+          }
+          writer->EndArray();
         }
 
         writer->EndObject();

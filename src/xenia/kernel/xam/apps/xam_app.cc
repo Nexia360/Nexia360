@@ -228,19 +228,10 @@ X_HRESULT XamApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
       //   +0x00  zero
       //   +0x04  0x0C, the launch-data command: navigate to a URI
       //   +0x08  the caller's app id
-      constexpr size_t kLaunchDataSize = 0x3FC;
-      constexpr size_t kUriOffset = 0x0C;
-      constexpr uint32_t kNavigateToUri = 0x0C;
-      std::vector<uint8_t> launch_data(kLaunchDataSize, 0);
-      xe::store_and_swap<uint32_t>(launch_data.data() + 0x04, kNavigateToUri);
-      xe::store_and_swap<uint32_t>(launch_data.data() + 0x08, caller_app_id);
       const std::string& navigate_uri = resolved.args;
-      const size_t copied =
-          std::min(navigate_uri.size(), kLaunchDataSize - kUriOffset - 1);
-      std::memcpy(launch_data.data() + kUriOffset, navigate_uri.data(), copied);
-
       auto xam = kernel_state_->GetKernelModule<XamModule>("xam.xex");
-      xam->loader_data().launch_data = std::move(launch_data);
+      xam->loader_data().launch_data =
+          BuildNavigateLaunchData(navigate_uri, caller_app_id);
 
       // Deliberately at error level. This is the one line that says whether
       // a tile got as far as the dashboard, and the default log_level is 0 -
@@ -251,7 +242,7 @@ X_HRESULT XamApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
           kXNotificationSystemStorageDevicesChanged, 0);
       kernel_state_->BroadcastNotification(
           kXNotificationSystemPushBackURI,
-          (caller_app_id << 16) | kNavigateToUri);
+          (caller_app_id << 16) | kLaunchCommandNavigateToUri);
       return X_E_SUCCESS;
     }
     case 0x0002B001: {

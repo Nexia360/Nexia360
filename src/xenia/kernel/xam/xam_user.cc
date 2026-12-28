@@ -2240,123 +2240,43 @@ dword_result_t XamUserCreateStatsEnumerator_entry(
     return X_ERROR_SUCCESS;
   }
 
-  // Memory Layout:
-  // X_USER_STATS_READ_RESULTS
-  // X_USER_STATS_VIEW[]
-  // X_USER_STATS_ROW[]
-  // X_USER_STATS_COLUMN[]
+  uint64_t pivot = start_rank;
+  if (type == X_STATS_ENUMERATOR_TYPE::XUID) {
+    pivot = xuid;
+  } else if (type == X_STATS_ENUMERATOR_TYPE::BY_RATING) {
+    pivot = start_i64rating;
+  }
+
+  const uint32_t specs_count = num_stats_specs;
+  const auto leaderboards =
+      kernel_state()->GetXboxLiveAPI()->LeaderboardsEnumerate(
+          title_id_, type, pivot, rows, std::span(stat_specs_ptr, specs_count));
+
+  X_USER_STATS_READ_RESULTS results = leaderboards->GetReadStatsResults();
 
   // 4E4D07D1 expects result to create session.
+  // 4B5607E8 expects view id otherwise crashes.
+  if (!results.views_ptr || results.num_views != specs_count) {
+    const uint32_t views_address = kernel_memory()->SystemHeapAlloc(
+        sizeof(X_USER_STATS_VIEW) * specs_count);
+    X_USER_STATS_VIEW* views_ptr =
+        kernel_memory()->TranslateVirtual<X_USER_STATS_VIEW*>(views_address);
 
-  const uint32_t results_address =
-      kernel_state()->memory()->SystemHeapAlloc(buffer_size);
-
-  X_USER_STATS_READ_RESULTS* results =
-      kernel_state()->memory()->TranslateVirtual<X_USER_STATS_READ_RESULTS*>(
-          results_address);
-
-  X_USER_STATS_VIEW* views_ptr =
-      reinterpret_cast<X_USER_STATS_VIEW*>(results + 1);
-
-  const uint32_t views_address =
-      kernel_memory()->HostToGuestVirtual(std::to_address(views_ptr));
-
-  X_USER_STATS_ROW* rows_ptr =
-      reinterpret_cast<X_USER_STATS_ROW*>(views_ptr + num_stats_specs);
-
-  results->num_views = num_stats_specs.value();
-  results->views_ptr = views_address;
-
-  for (size_t view_index = 0; view_index < num_stats_specs; view_index++) {
-    const X_USER_STATS_SPEC& stat_spec_ptr = stat_specs_ptr[view_index];
-
-    X_USER_STATS_VIEW& view_ptr = views_ptr[view_index];
-    const uint32_t view_id = stat_spec_ptr.view_id;
-    const uint32_t columns_count = stat_spec_ptr.num_column_ids;
-
-    const auto spa_stats_view =
-        kernel_state()->emulator()->game_info_database()->GetStatsView(view_id);
-
-    if (IsTrueSkillViewID(view_id)) {
-      XELOGI("TrueSkill View ID: {:08X}", view_id);
+    for (uint32_t view_index = 0; view_index < specs_count; view_index++) {
+      views_ptr[view_index].view_id = stat_specs_ptr[view_index].view_id;
+      views_ptr[view_index].total_view_rows = 0;
+      views_ptr[view_index].num_rows = 0;
+      views_ptr[view_index].rows_ptr = 0;
     }
 
-    // 4B5607E8 expects view id otherwise crashes.
-    view_ptr.view_id = view_id;
-    view_ptr.total_view_rows = rows;
-
-    view_ptr.num_rows = rows;
-
-    const uint32_t rows_address =
-        kernel_memory()->HostToGuestVirtual(std::to_address(rows_ptr));
-
-    view_ptr.rows_ptr = rows_address;
-
-    X_USER_STATS_COLUMN* columns_ptr =
-        reinterpret_cast<X_USER_STATS_COLUMN*>(rows_ptr + rows);
-
-    for (uint32_t row_index = 0; row_index < rows; row_index++) {
-      X_USER_STATS_ROW& row_ptr = rows_ptr[row_index];
-
-      const uint32_t entry_count = row_index + 1;
-
-      // Dummy players
-      const std::string gamertag = fmt::format("Nexia User {}", entry_count);
-      xe::string_util::copy_truncating(row_ptr.gamertag, gamertag.c_str(),
-                                       sizeof(row_ptr.gamertag));
-
-      row_ptr.rank = entry_count;
-      row_ptr.i64Rating = entry_count;
-
-      row_ptr.xuid =
-          kernel_state()->xam_state()->profile_manager()->GenerateXuidOnline();
-
-      if (!stat_spec_ptr.num_column_ids) {
-        continue;
-      }
-
-      const uint32_t columns_address =
-          kernel_memory()->HostToGuestVirtual(std::to_address(columns_ptr));
-
-      row_ptr.num_columns = columns_count;
-      row_ptr.columns_ptr = columns_address;
-
-      for (size_t column_index = 0; column_index < columns_count;
-           column_index++) {
-        X_USER_STATS_COLUMN& column_ptr = columns_ptr[column_index];
-        const uint32_t column_id = stat_spec_ptr.column_ids[column_index];
-
-        column_ptr.column_id = column_id;
-        column_ptr.value.data = {};
-
-        // Determine the property type
-        if (IsTrueSkillViewID(view_id)) {
-          column_ptr.value.type = GetTrueSkillColumnType(column_ptr.column_id);
-        } else {
-          if (spa_stats_view.has_value()) {
-            for (const auto& column :
-                 spa_stats_view.value().shared_view.column_entries) {
-              if (column.attribute_id == column_id) {
-                column_ptr.value.type =
-                    xam::UserData::get_type(column.property_id);
-              }
-            }
-          } else {
-            column_ptr.value.type = xam::X_USER_DATA_TYPE::INT32;
-            assert_always();
-          }
-        }
-      }
-
-      columns_ptr += columns_count;
-    }
-
-    rows_ptr = reinterpret_cast<X_USER_STATS_ROW*>(columns_ptr + 1);
+    results.num_views = specs_count;
+    results.views_ptr = views_address;
   }
 
   uint8_t* results_out_ptr = reinterpret_cast<uint8_t*>(e->AppendItem());
 
-  std::memcpy(results_out_ptr, results, buffer_size);
+  std::memset(results_out_ptr, 0, buffer_size);
+  std::memcpy(results_out_ptr, &results, sizeof(results));
 
   *buffer_size_ptr = buffer_size;
 

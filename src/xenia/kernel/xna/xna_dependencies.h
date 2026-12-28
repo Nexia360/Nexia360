@@ -74,6 +74,9 @@ bool ExtractZipArchive(const std::filesystem::path& archive,
 
 bool DeployXnaHostPayload(std::string* out_message);
 
+bool WriteStandInFont(const std::string& name,
+                      const std::filesystem::path& target);
+
 bool BuildXnaDependencyZip(const std::filesystem::path& source_dir,
                            const std::filesystem::path& zip_path,
                            std::string* out_report);

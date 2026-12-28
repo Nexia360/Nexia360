@@ -58,6 +58,8 @@ bool ExtractFlashModule(const std::filesystem::path& image,
                         const std::string& pe_name,
                         const std::filesystem::path& out_file);
 
+uint32_t XexFileVersion(const std::filesystem::path& path);
+
 // EVERY file the NAND's own directory names - the modules, their .xexp2
 // patches, the typefaces, crl/dae/secdata and the rest - written into out_dir
 // under its name on the chip, read through the chip's block map so a

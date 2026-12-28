@@ -479,6 +479,12 @@ class XLiveAPI {
   std::unique_ptr<LeaderboardObjectJSON> LeaderboardsFind(
       const XGI_XUSER_READ_STATS stats);
 
+  std::unique_ptr<LeaderboardObjectJSON> LeaderboardsEnumerate(
+      uint32_t title_id, X_STATS_ENUMERATOR_TYPE type, uint64_t pivot,
+      uint32_t rows, std::span<const X_USER_STATS_SPEC> specs);
+
+  bool LeaderboardReset(uint32_t view_id);
+
   void DeleteSession(uint64_t sessionId);
 
   void DeleteAllSessionsByMac();

@@ -1716,6 +1716,11 @@ std::filesystem::path EmulatorWindow::DashboardFile(
   return xe::filesystem::GetDashboardFolder() / name;
 }
 
+namespace {
+size_t DropFlashPrefix(const std::filesystem::path& dashboard,
+                       bool replace_older);
+}  // namespace
+
 // Starting with nothing to run: play the boot animation, then the dashboard.
 //
 // The animation is a KERNEL CALL, not a title launch. AniStartBootAnimation
@@ -1738,6 +1743,8 @@ void EmulatorWindow::BootToDashboard() {
            xe::path_to_utf8(dashboard));
     return;
   }
+
+  DropFlashPrefix(dashboard.parent_path(), false);
 
   if (XFAILED(kernel::xboxkrnl::StartBootAnimation())) {
     XELOGI("Boot: no boot animation; going straight to the dash");
@@ -1896,6 +1903,7 @@ std::string InstallSystemUpdateTree(
     std::vector<std::filesystem::path>* out_packages);
 std::string ReplaceDashboardFontsFromFlash(
     const std::filesystem::path& dashboard);
+std::string PlaceStandInFonts(const std::filesystem::path& dashboard);
 }  // namespace
 
 // The install half of InstallContent, without the file picker, so a package
@@ -3600,6 +3608,16 @@ xe::X_STATUS EmulatorWindow::RunTitle(
     return X_STATUS_NO_SUCH_FILE;
   }
 
+  if (const auto dashboard = xe::filesystem::GetDashboardFolder();
+      std::filesystem::exists(dashboard / "dash.xex", ec) ||
+      std::filesystem::exists(dashboard / "Xna_TitleLauncher.xex", ec)) {
+    DropFlashPrefix(dashboard, false);
+    const std::string fonts = PlaceStandInFonts(dashboard);
+    if (!fonts.empty()) {
+      XELOGE("{}", fonts);
+    }
+  }
+
   if (emulator_->is_title_open()) {
     auto xam =
         emulator_->kernel_state()->GetKernelModule<kernel::xam::XamModule>(
@@ -3824,11 +3842,11 @@ struct XnaSetupState {
 // update is copied, not just these - a system title loads its own modules and
 // fonts off media:, which is this folder - but these are the ones worth
 // naming: dash.xex, AvatarEditor.xex so the Avatar Editor menu can run the
-// console's own editor instead of the built-in one, and $flash_xam.xex, which
+// console's own editor instead of the built-in one, and xam.xex, which
 // only exists once su20076000_00000000 has been unpacked - a Dashboard folder
 // without it is from before that, and gets the update again.
 constexpr const char* kXnaSetupDashboardFiles[] = {
-    "dash.xex", "AvatarEditor.xex", "$flash_xam.xex"};
+    "dash.xex", "AvatarEditor.xex", "xam.xex"};
 
 // The XNA Indie Player's title update - the package a console downloads the
 // first time it starts a 4.0 game. Its xna_titlelauncher.xexp patches the
@@ -3926,13 +3944,32 @@ std::string ReplaceDashboardFontsFromFlash(
   // who has installed the system update and not a NAND dump yet gets the
   // one line that tells them what to do, not three failures.
   if (!seen) {
-    return "Dashboard: no flash typefaces installed - install a NAND dump "
+    return PlaceStandInFonts(dashboard) +
+           "Dashboard: no flash typefaces installed - install a NAND dump "
            "through Install Content for the console's own fonts\n";
   }
   for (const char* name : kDashboardTypefaces) {
     if (!placed.count(name)) {
       report += std::string("Dashboard: ") + name +
                 " is not in the extracted flash assets\n";
+    }
+  }
+  return report + PlaceStandInFonts(dashboard);
+}
+
+std::string PlaceStandInFonts(const std::filesystem::path& dashboard) {
+  std::string report;
+  for (const char* name : kDashboardTypefaces) {
+    std::error_code ec;
+    const auto target = dashboard / name;
+    if (std::filesystem::exists(target, ec)) {
+      continue;
+    }
+    if (kernel::xna::WriteStandInFont(name, target)) {
+      report +=
+          fmt::format("Dashboard: Nexia's own font stands in for {}\n", name);
+    } else {
+      report += fmt::format("Dashboard: FAILED - no font for {}\n", name);
     }
   }
   return report;
@@ -3972,6 +4009,45 @@ bool IsSystemUpdatePackage(const std::filesystem::path& path) {
          header->content_metadata.content_type == XContentType::kInstaller &&
          header->content_metadata.execution_info.title_id.get() ==
              kernel::kDashboardID;
+}
+
+size_t DropFlashPrefix(const std::filesystem::path& dashboard,
+                       bool replace_older) {
+  constexpr std::string_view kPrefix = "$flash_";
+  std::error_code ec;
+  std::vector<std::filesystem::path> prefixed;
+  for (const auto& file : std::filesystem::directory_iterator(
+           dashboard,
+           std::filesystem::directory_options::skip_permission_denied, ec)) {
+    if (xe::path_to_utf8(file.path().filename()).starts_with(kPrefix)) {
+      prefixed.push_back(file.path());
+    }
+  }
+  size_t renamed = 0;
+  for (const auto& path : prefixed) {
+    const std::string name =
+        xe::path_to_utf8(path.filename()).substr(kPrefix.size());
+    if (name.empty()) {
+      continue;
+    }
+    const auto target = dashboard / xe::to_path(name);
+    if (std::filesystem::exists(target, ec)) {
+      const uint32_t current = kernel::xam::xui::XexFileVersion(target);
+      if (!replace_older || !current ||
+          current >= kernel::xam::xui::XexFileVersion(path)) {
+        continue;
+      }
+    }
+    std::filesystem::rename(path, target, ec);
+    if (ec) {
+      XELOGW("Dashboard: could not rename {} to {}: {}",
+             xe::path_to_utf8(path.filename()), name, ec.message());
+      ec.clear();
+      continue;
+    }
+    ++renamed;
+  }
+  return renamed;
 }
 
 // Unpacks it into the Dashboard folder under the names it carries. Returns how
@@ -4048,6 +4124,11 @@ std::string CopyDashboardModules(
       continue;
     }
     ++copied;
+  }
+  if (const size_t renamed = DropFlashPrefix(dashboard, true)) {
+    flash_report += fmt::format(
+        "Dashboard: {} flash file(s) saved without the $flash_ prefix\n",
+        renamed);
   }
   std::string report = fmt::format("Dashboard: {} file(s) -> {}\n", copied,
                                    xe::path_to_utf8(dashboard)) +
@@ -4224,6 +4305,7 @@ void RunXnaSetup(std::shared_ptr<XnaSetupState> state, Emulator* emulator) {
   const bool avatars_installed =
       std::filesystem::exists(catalog, ec) ||
       std::filesystem::is_regular_file(catalog.parent_path(), ec);
+  DropFlashPrefix(dashboard, false);
   bool dashboard_installed = true;
   for (const char* name : kXnaSetupDashboardFiles) {
     if (!std::filesystem::exists(dashboard / name, ec)) {

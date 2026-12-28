@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "xenia/xbox.h"
 
@@ -56,6 +57,11 @@ struct UriResolution {
 // module resolves to.
 X_HRESULT ResolveUri(const std::string& uri, bool trusted,
                      bool prefer_content_explorer, UriResolution* out);
+
+constexpr uint32_t kLaunchCommandNavigateToUri = 0x0C;
+
+std::vector<uint8_t> BuildNavigateLaunchData(const std::string& uri,
+                                             uint32_t caller_app_id);
 
 }  // namespace xam
 }  // namespace kernel

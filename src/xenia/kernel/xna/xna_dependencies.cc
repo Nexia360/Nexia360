@@ -553,7 +553,42 @@ std::string ReadInstalledHostVersion(const std::filesystem::path& path) {
   return version;
 }
 
+constexpr const char* kFontFolder = "fonts/";
+
 }  // namespace
+
+bool WriteStandInFont(const std::string& name,
+                      const std::filesystem::path& target) {
+  const std::string wanted = kFontFolder + name;
+  for (size_t i = 0; i < kXnaHostPayloadCount; ++i) {
+    const auto& file = kXnaHostPayload[i];
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    if (wanted != file.name || !PayloadBytes(file, &data, &size)) {
+      continue;
+    }
+    std::error_code ec;
+    auto staging = target;
+    staging += ".new";
+    {
+      std::ofstream out(staging, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(data),
+                static_cast<std::streamsize>(size));
+      out.close();
+      if (!out) {
+        std::filesystem::remove(staging, ec);
+        return false;
+      }
+    }
+    std::filesystem::rename(staging, target, ec);
+    if (ec) {
+      std::filesystem::remove(staging, ec);
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
 
 bool DeployXnaHostPayload(std::string* out_message) {
   if (!kXnaHostPayloadCount) {
@@ -578,6 +613,9 @@ bool DeployXnaHostPayload(std::string* out_message) {
   std::vector<std::string> failed;
   for (size_t i = 0; i < kXnaHostPayloadCount; ++i) {
     const auto& file = kXnaHostPayload[i];
+    if (std::string(file.name).starts_with(kFontFolder)) {
+      continue;
+    }
     const uint8_t* data = nullptr;
     size_t size = 0;
     if (!PayloadBytes(file, &data, &size)) {

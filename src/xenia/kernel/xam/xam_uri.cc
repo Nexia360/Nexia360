@@ -9,14 +9,28 @@
 
 #include "xenia/kernel/xam/xam_uri.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
+#include "xenia/base/memory.h"
 #include "xenia/base/string.h"
 
 namespace xe {
 namespace kernel {
 namespace xam {
+
+std::vector<uint8_t> BuildNavigateLaunchData(const std::string& uri,
+                                             uint32_t caller_app_id) {
+  constexpr size_t kLaunchDataSize = 0x3FC;
+  constexpr size_t kUriOffset = 0x0C;
+  std::vector<uint8_t> data(kLaunchDataSize, 0);
+  xe::store_and_swap<uint32_t>(data.data() + 0x04, kLaunchCommandNavigateToUri);
+  xe::store_and_swap<uint32_t>(data.data() + 0x08, caller_app_id);
+  const size_t copied = std::min(uri.size(), kLaunchDataSize - kUriOffset - 1);
+  std::memcpy(data.data() + kUriOffset, uri.data(), copied);
+  return data;
+}
 
 namespace {
 

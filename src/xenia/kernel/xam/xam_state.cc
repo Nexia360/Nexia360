@@ -298,20 +298,22 @@ void XamState::LoadLanguageLocaleFallback() {
 }
 
 void XamState::LoadLanguageTypefacePatch() {
-  const std::array<std::u16string, 7> patch_data = {
+  const std::array<std::u16string, 9> patch_data = {
       u"",
       u"file://media:/XenonSCLatin.xttp2",
       u"file://media:/XenonCLatin.xttp2",
       u"file://media:/XenonJKLatin.xttp2",
       u"file://media:/XenonSCLatin.xttp1",
       u"file://media:/XenonCLatin.xttp1",
-      u"file://media:/XenonJKLatin.xttp1"};
+      u"file://media:/XenonJKLatin.xttp1",
+      u"file://media:/xenonclatin.xtt",
+      u"file://media:/xenonjklatin.xtt"};
 
   constexpr uint32_t array_start = 0x80D10000;
 
   if (kernel_state_->memory()
           ->LookupHeap(0x80000000)
-          ->AllocFixed(array_start, 0x168, 0x1000, kMemoryAllocationCommit,
+          ->AllocFixed(array_start, 0x400, 0x1000, kMemoryAllocationCommit,
                        kMemoryProtectRead | kMemoryProtectWrite)) {
     char16_t* ptr =
         kernel_state_->memory()->TranslateVirtual<char16_t*>(array_start);
@@ -330,11 +332,17 @@ uint32_t XamState::GetLanguageTypefacePatch(uint32_t language) const {
   // checks an out of bounds address to see if either a flag of 0x1000 or 0x2000
   // is set. If first then use xttp1, if other use xttp2, else just return empty
   // pointer. for now only usng xttp2
+  const auto installed = [this](const std::string_view path) {
+    return kernel_state_->file_system()->ResolvePath(path) != nullptr;
+  };
   uint32_t index = 0;
   if (language == 17) {  // kSChinese
     index = 1;
   } else if (language == 8) {  // kTChinese
-    index = 2;
+    index = installed("media:\\UI\\XboxTC.xtt") ? 7 : 2;
+  } else if ((language == 2 || language == 7) &&
+             installed("media:\\UI\\XboxJK.xtt")) {
+    index = 8;
   } else {
     index = 3;
   }

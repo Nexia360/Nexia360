@@ -139,7 +139,7 @@ class XamState {
   uint32_t online_schema_data_address;
   bool online_schema_fetched_ = false;
   std::array<uint32_t, 0x12> language_fallback_address_{};
-  std::array<uint32_t, 0x7> language_type_face_patch_{};
+  std::array<uint32_t, 0x9> language_type_face_patch_{};
   uint32_t iptv_name_address_{};
 };
 
