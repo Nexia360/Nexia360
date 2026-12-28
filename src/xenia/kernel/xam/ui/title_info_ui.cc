@@ -10,6 +10,7 @@
 #include "xenia/kernel/xam/ui/title_info_ui.h"
 
 #include "xenia/emulator.h"
+#include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/xam/ui/game_achievements_ui.h"
 
 #include "xenia/base/system.h"
@@ -45,6 +46,9 @@ void TitleListUI::LoadProfileTitleList(xe::ui::ImGuiDrawer* imgui_drawer,
 
   info_ = kernel_state()->xam_state()->user_tracker()->GetPlayedTitles(
       profile->xuid());
+  std::erase_if(info_, [](const TitleInfo& title) {
+    return !IsListedGame(title.id, !title.title_name.empty());
+  });
   for (const auto& title_info : info_) {
     if (!title_info.icon.empty()) {
       data[title_info.id] = title_info.icon;

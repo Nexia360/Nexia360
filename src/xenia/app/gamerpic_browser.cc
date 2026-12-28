@@ -651,6 +651,12 @@ void TitleGamerpicBrowser::OnDraw(ImGuiIO& io) {
       selected_title_gamerpics_ = {};
     }
 
+    if (!gamerpic_args_.browser_open &&
+        !ImGui::IsPopupOpen(page_selection_title.c_str()) &&
+        GamepadCloseRequested()) {
+      titles_args_.browser_open = false;
+    }
+
     DrawPageSelection(current_page_, page_selection_title);
 
     DrawGamerpicsBrowser(selected_title_gamerpics_, gamerpic_args_);
@@ -710,6 +716,10 @@ void TitleGamerpicBrowser::DrawPageSelection(
     }
 
     ImGui::SetItemTooltip("Navigate to Page");
+
+    if (GamepadCloseRequested()) {
+      ImGui::CloseCurrentPopup();
+    }
 
     ImGui::EndPopup();
   }

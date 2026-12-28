@@ -31,20 +31,28 @@ SigninUI::SigninUI(xe::ui::ImGuiDrawer* imgui_drawer,
     title_ = "Sign In - Xbox Live Enabled Profiles";
   }
 
-  const auto gamerpic_key = CreateProfileUI::GetDefaultGamerPictureKey();
+  can_sign_out_ =
+      (flags_ & static_cast<uint32_t>(SigninUiFlags::AllowSignout)) != 0 ||
+      kernel_state()->title_id() == kDashboardID;
+}
 
-  if (gamerpic_key.has_value()) {
-    create_profile_args_.gamerpic_key = gamerpic_key;
-    create_profile_args_.downloaded_gamerpics =
-        kernel_state()->GetXboxLiveAPI()->DownloadCompleteGamerpic(
-            gamerpic_key.value());
-  }
+SigninUI::~SigninUI() {
+  imgui_drawer()->GetFocusManager()->UIDropFocus("SigninUI");
 }
 
 void SigninUI::OnDraw(ImGuiIO& io) {
   if (!has_opened_) {
+    imgui_drawer()->GetFocusManager()->UISetFocus("SigninUI");
     ImGui::OpenPopup(title_.c_str());
     has_opened_ = true;
+    ReloadProfiles(true, flags_);
+  }
+  if (creating_profile_) {
+    if (!IsTopmostDialog()) {
+      return;
+    }
+    creating_profile_ = false;
+    ImGui::OpenPopup(title_.c_str());
     ReloadProfiles(true, flags_);
   }
   if (ImGui::BeginPopupModal(title_.c_str(), nullptr,
@@ -148,17 +156,11 @@ void SigninUI::OnDraw(ImGuiIO& io) {
     ImGui::Spacing();
 
     if (ImGui::Button("Create Profile")) {
-      create_profile_args_.dialog_open = true;
-      ImGui::OpenPopup("Create Profile");
+      creating_profile_ = true;
+      ImGui::CloseCurrentPopup();
+      new CreateProfileUI(imgui_drawer(), kernel_state()->emulator());
     }
     ImGui::Spacing();
-
-    if (create_profile_args_.dialog_open) {
-      if (!xeDrawCreateProfile(imgui_drawer(), kernel_state()->emulator(),
-                               create_profile_args_)) {
-        ReloadProfiles(false, flags_);
-      }
-    }
 
     if (ImGui::Button("OK")) {
       std::map<uint8_t, uint64_t> profile_map;
@@ -176,12 +178,34 @@ void SigninUI::OnDraw(ImGuiIO& io) {
     }
     ImGui::SameLine();
 
-    if (ImGui::Button("Cancel")) {
+    std::map<uint8_t, uint64_t> signed_in;
+    if (can_sign_out_) {
+      for (uint32_t i = 0; i < users_needed_; i++) {
+        const uint8_t slot = chosen_slots_[i];
+        if (slot == XUserIndexAny) {
+          continue;
+        }
+        if (const auto* profile = profile_manager_->GetProfile(slot)) {
+          signed_in[slot] = profile->xuid();
+        }
+      }
+    }
+    if (!signed_in.empty()) {
+      if (ImGui::Button("Sign Out")) {
+        profile_manager_->LogoutMultiple(signed_in);
+        ImGui::CloseCurrentPopup();
+        Close();
+      }
+      ImGui::SameLine();
+    }
+
+    if (ImGui::Button("Cancel") || GamepadCloseRequested()) {
       ImGui::CloseCurrentPopup();
       Close();
     }
 
     ImGui::Spacing();
+    ImGui::TextDisabled("A: Select | B/Back: Cancel");
     ImGui::Spacing();
     ImGui::EndPopup();
   } else {

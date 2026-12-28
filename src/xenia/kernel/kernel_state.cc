@@ -151,14 +151,6 @@ xex2_opt_execution_info* KernelState::GetExecutionInfo() const {
 }
 
 uint32_t KernelState::title_id() const {
-  // A HOSTED TITLE HAS NO EXECUTABLE MODULE. An XNA title runs its own IL on
-  // the host CLR and never loads a XEX, so there is nothing here to read a
-  // title id out of - and everything keyed on the title, content and profile
-  // storage included, would look up title 0 instead of the real one. The
-  // launcher knows it from the package's content header and sets it here.
-  if (hosted_title_id_) {
-    return hosted_title_id_;
-  }
   if (!executable_module_) {
     return 0;
   }
@@ -1128,6 +1120,10 @@ std::string RelativeToMount(const std::string& path,
 X_RESULT KernelState::ApplyTitleUpdate(
     const object_ref<UserModule> title_module) {
   object_ref<UserModule> patch_module = {};
+  const bool is_executable = !executable_module_;
+  if (is_executable) {
+    title_update_applied_ = false;
+  }
 
   // Prefer the library-managed active update, loaded directly from disk so
   // large updates don't need to be copied or linked into the content tree.
@@ -1230,6 +1226,8 @@ X_RESULT KernelState::ApplyTitleUpdate(
     }
   }
 
+  const bool from_library = bool(patch_module);
+
   // Fall back to the legacy content-tree lookup.
   if (!patch_module) {
     const auto title_updates = FindTitleUpdate(title_module->title_id());
@@ -1280,7 +1278,11 @@ X_RESULT KernelState::ApplyTitleUpdate(
     }
   }
 
-  return ApplyTitleUpdate(title_module, patch_module);
+  const X_RESULT result = ApplyTitleUpdate(title_module, patch_module);
+  if (is_executable && from_library && result == X_STATUS_SUCCESS) {
+    title_update_applied_ = true;
+  }
+  return result;
 }
 
 std::vector<xam::XCONTENT_DATA_INTERNAL> KernelState::FindTitleUpdate(

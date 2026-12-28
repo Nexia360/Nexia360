@@ -576,6 +576,42 @@ void XLiveAPI::Init() {
   }
 }
 
+void XLiveAPI::ConnectSignedInUser() {
+  if (cvars::network_mode < NETWORK_MODE::XBOXLIVE) {
+    return;
+  }
+  std::thread([this]() {
+    static std::mutex connect_mutex;
+    std::lock_guard<std::mutex> lock(connect_mutex);
+
+    const auto* tracker = kernel_state()->xam_state()->user_tracker();
+    if (!tracker->LoggedInToLive()) {
+      return;
+    }
+    if (IsConnectedToServer()) {
+      StartTransport();
+    } else {
+      if (!whoami_requested_.load()) {
+        StartWhoamiAsync();
+      }
+      if (GetInitState() == InitState::Pending) {
+        Init();
+      } else {
+        SelectNetworkMode(cvars::network_mode, false);
+      }
+    }
+    XELOGI("Sign in: hub connection {}", IsConnectedToServer() ? "up" : "down");
+
+    if (kernel_state()->title_id() == kDashboardID && IsConnectedToServer() &&
+        tracker->LoggedInToLive()) {
+      kernel_state()->BroadcastNotification(kXNotificationLiveConnectionChanged,
+                                            X_ONLINE_S_LOGON_DISCONNECTED);
+      kernel_state()->BroadcastNotification(kXNotificationLiveConnectionChanged,
+                                            tracker->GetLogonState());
+    }
+  }).detach();
+}
+
 NETWORK_MODE XLiveAPI::RefreshNetworkMode(bool lan_limit) {
   const bool is_initialized = initialized_ != InitState::Pending;
 
@@ -1708,26 +1744,6 @@ std::vector<std::unique_ptr<SessionObjectJSON>> XLiveAPI::GetTitleSessions(
     separator = "&";
   }
 
-  const bool hosted = kernel_state()->hosted_title_id() &&
-                      kernel_state()->hosted_title_id() == title_id;
-  const std::string& hosted_name = kernel_state()->emulator()->title_name();
-
-  if (hosted && !hosted_name.empty()) {
-    std::string encoded;
-
-    for (const unsigned char character : hosted_name) {
-      if (std::isalnum(character) || character == '-' || character == '_' ||
-          character == '.' || character == '~') {
-        encoded += static_cast<char>(character);
-      } else {
-        encoded += fmt::format("%{:02X}", character);
-      }
-    }
-
-    route += separator + "name=" + encoded;
-    separator = "&";
-  }
-
   std::string endpoint = BuildEndpoint(route);
 
   std::unique_ptr<HTTPResponseObjectJSON> response = Get(endpoint);
@@ -1756,18 +1772,6 @@ std::vector<std::unique_ptr<SessionObjectJSON>> XLiveAPI::GetTitleSessions(
     assert_true(valid);
 
     sessions.push_back(std::move(session));
-  }
-
-  if (hosted) {
-    const std::string& name = hosted_name;
-    sessions.erase(
-        std::remove_if(sessions.begin(), sessions.end(),
-                       [&name](const std::unique_ptr<SessionObjectJSON>& s) {
-                         return s->Title() != name;
-                       }),
-        sessions.end());
-    XELOGI("GetTitleSessions: {} session(s) of hosted title \"{}\"",
-           sessions.size(), name);
   }
 
   XELOGI("GetTitleSessions found {} sessions.", sessions.size());
@@ -3674,9 +3678,7 @@ void XLiveAPI::XSessionCreate(uint64_t sessionId, XGI_SESSION_CREATE* data) {
 
   {
     const std::vector<uint8_t> icon =
-        kernel_state()->hosted_title_id()
-            ? xna::XnaTitleIcon()
-            : kernel_state()->emulator()->xna_game_icon();
+        kernel_state()->emulator()->xna_game_icon();
     if (!icon.empty()) {
       std::vector<char> encoded(AV_BASE64_SIZE(icon.size()));
       if (av_base64_encode(encoded.data(), static_cast<int>(encoded.size()),
@@ -3870,9 +3872,10 @@ const std::vector<xam::Property> XLiveAPI::SessionPropertiesGet(
   return properties->Properties();
 }
 
-SessionObjectJSON XLiveAPI::XSessionGet(uint64_t sessionId) {
-  std::string endpoint = BuildEndpoint(fmt::format(
-      "title/{:08X}/sessions/{:016x}", kernel_state()->title_id(), sessionId));
+SessionObjectJSON XLiveAPI::XSessionGet(uint64_t sessionId, uint32_t title_id) {
+  std::string endpoint = BuildEndpoint(
+      fmt::format("title/{:08X}/sessions/{:016x}",
+                  title_id ? title_id : kernel_state()->title_id(), sessionId));
 
   std::unique_ptr<SessionObjectJSON> session =
       std::make_unique<SessionObjectJSON>();
@@ -4520,7 +4523,12 @@ PresenceObjectJSON XLiveAPI::BuildRichPresenceRequest(
           kernel_state()->emulator()->presence_title_name());
       if (auto* updates = kernel_state()->emulator()->title_update_manager()) {
         const std::string active = updates->GetActive(title_id);
-        if (!active.empty() && active != util::kNoTitleUpdateId) {
+        const bool selected =
+            !active.empty() && active != util::kNoTitleUpdateId;
+        if (selected && !kernel_state()->title_update_applied()) {
+          profile_presence.TitleUpdate(
+              kernel_state()->emulator()->title_version());
+        } else if (selected) {
           std::string label = active;
           std::string hash;
           for (const auto& entry : updates->List(title_id)) {

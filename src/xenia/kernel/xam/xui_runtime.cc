@@ -143,21 +143,26 @@ bool AssetStore::Open(const std::filesystem::path& directory) {
   // rather than by a fixed file name.
   std::filesystem::path font_path;
   std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
-    if (!entry.is_regular_file(ec)) {
-      continue;
+  for (const auto& folder : {directory, directory.parent_path()}) {
+    for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+      if (!entry.is_regular_file(ec)) {
+        continue;
+      }
+      const std::string name =
+          xe::utf8::lower_ascii(xe::path_to_utf8(entry.path().filename()));
+      if (!name.ends_with(".xtt")) {
+        continue;
+      }
+      if (name.find("segoe") != std::string::npos) {
+        font_path = entry.path();
+        break;
+      }
+      if (font_path.empty()) {
+        font_path = entry.path();
+      }
     }
-    const std::string name =
-        xe::utf8::lower_ascii(xe::path_to_utf8(entry.path().filename()));
-    if (!name.ends_with(".xtt")) {
-      continue;
-    }
-    if (name.find("segoe") != std::string::npos) {
-      font_path = entry.path();
+    if (!font_path.empty()) {
       break;
-    }
-    if (font_path.empty()) {
-      font_path = entry.path();
     }
   }
   if (font_path.empty() || !ReadWholeFile(font_path, &font_data_) ||

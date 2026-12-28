@@ -57,9 +57,6 @@
 #include "xenia/kernel/xam/xdbf/spa_info.h"
 #include "xenia/kernel/xbdm/xbdm_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
-#include "xenia/kernel/xna/xna_bridge.h"
-#include "xenia/kernel/xna/xna_console_natives.h"
-#include "xenia/kernel/xna/xna_host.h"
 #include "xenia/kernel/xna/xna_launcher.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
@@ -94,19 +91,6 @@ DEFINE_string(
     "or the module specified by the game. Leave blank to launch the default "
     "module.",
     "General");
-
-DEFINE_bool(xna_bridge_selftest, false,
-            "Call a kernel export from host code at launch to verify the "
-            "XNA host bridge, and log what came back.",
-            "XNA");
-
-DEFINE_bool(xna_direct, true,
-            "Run an XNA title the way the console did: boot the "
-            "dashboard's own Xna_TitleLauncher.xex as a guest title and "
-            "let the Compact Framework inside it execute the game's IL. "
-            "Off runs that IL on the host CLR against the Compact "
-            "Framework assemblies instead.",
-            "XNA");
 
 DEFINE_bool(allow_game_relative_writes, false,
             "Not useful to non-developers. Allows code to write to paths "
@@ -468,8 +452,6 @@ X_STATUS Emulator::TerminateTitle(bool clear_handles) {
   // Background translation reads the title's code and installs into its
   // dynamic module, both of which teardown frees. FlushCode resumes it.
   processor()->PauseBackgroundTranslation();
-  // A hosted title's RuntimeHost goes with the user modules below.
-  kernel::xna::XnaConsoleNatives::Instance().Reset();
   kernel::xam::ResetVoiceCapture();
   kernel::xam::ResetXnetState();
   XELOGI("TerminateTitle: audio clients");
@@ -904,14 +886,8 @@ X_STATUS Emulator::LaunchPath(const std::filesystem::path& path) {
       // signature alone does not distinguish it. It has no default.xex, and
       // LaunchStfsContainer would fail looking for one - the launcher mounts
       // the container itself.
-      kernel::xna::XnaPackageInfo xna_info;
-      if (kernel::xna::IsXnaPackage(path, &xna_info)) {
-        if (cvars::xna_direct) {
-          return LaunchXnaGuestTitle(path);
-        }
-        X_STATUS result = CompleteLaunch(path, "");
-        kernel_state_->deployment_type_ = XDeploymentType::kDownload;
-        return result;
+      if (kernel::xna::IsXnaPackage(path, nullptr)) {
+        return LaunchXnaGuestTitle(path);
       }
       mount_result = MountPath(path, "\\Device\\Package_0");
       return mount_result ? mount_result : LaunchStfsContainer(path);
@@ -934,19 +910,9 @@ X_STATUS Emulator::LaunchPath(const std::filesystem::path& path) {
       // AN XNA TITLE THAT WAS BUILT RATHER THAN DOWNLOADED.
       //
       // It arrives as a directory, or as the managed exe itself, and neither
-      // carries a container signature - so every case above declines it and
-      // this one used to return NOT_SUPPORTED before the XNA check inside
-      // CompleteLaunch was ever reached. There is no module path to find and
-      // nothing to mount here: a hosted title's files are answered from the
-      // package the XNA launcher mounts for itself.
-      kernel::xna::XnaPackageInfo xna_info;
-      if (kernel::xna::IsXnaPackage(path, &xna_info)) {
-        if (cvars::xna_direct) {
-          return LaunchXnaGuestTitle(path);
-        }
-        X_STATUS result = CompleteLaunch(path, "");
-        kernel_state_->deployment_type_ = XDeploymentType::kDownload;
-        return result;
+      // carries a container signature, so every case above declines it.
+      if (kernel::xna::IsXnaPackage(path, nullptr)) {
+        return LaunchXnaGuestTitle(path);
       }
       return X_STATUS_NOT_SUPPORTED;
     } break;
@@ -1003,8 +969,6 @@ X_STATUS Emulator::LaunchXnaGuestTitle(const std::filesystem::path& path) {
   // still knows which game it was asked for.
   xna_guest_package_ = path;
 
-  // What this does, and why it is not the same job as the host CLR path.
-  //
   // An XBLIG was never a title of its own. It was a managed exe the
   // console's Xna_TitleLauncher.xex - a system title shipped beside
   // dash.xex - loaded into the Compact Framework and ran. So the thing
@@ -1018,18 +982,14 @@ X_STATUS Emulator::LaunchXnaGuestTitle(const std::filesystem::path& path) {
   //
   // The launcher is told which game by launch data, built below exactly as
   // dash.xex builds it. It needs the 4.0 runtime title update (applied from
-  // the library) to accept v4.0 games. Still young, so it fails loudly
-  // instead of falling back to the host CLR: a quiet fallback would hide
-  // exactly how far it got, which is the one thing
-  // worth learning from a run. --xna_direct=false chooses the old path
-  // deliberately.
+  // the library) to accept v4.0 games.
   const auto launcher =
       xe::filesystem::GetDashboardFolder() / "Xna_TitleLauncher.xex";
   std::error_code ec;
   if (!std::filesystem::exists(launcher, ec)) {
     XELOGE(
-        "XNA direct: no Xna_TitleLauncher.xex beside the dashboard at "
-        "{}; use --xna_direct=false to run on the host CLR instead",
+        "XNA: no launcher at {}; run File > XNA Titles > Setup XNA to install "
+        "the dashboard",
         xe::path_to_utf8(launcher));
     return X_STATUS_NOT_FOUND;
   }
@@ -2472,7 +2432,13 @@ bool Emulator::ExceptionCallback(Exception* ex) {
   int found = 0;
   for (uint32_t offset = 0; offset < 0x400 && found < 16; offset += 4) {
     const uint32_t slot = sp + offset;
-    if (slot < 0x10000 || slot >= 0xFFFF0000 || !memory()->LookupHeap(slot)) {
+    if (slot < 0x10000 || slot >= 0xFFFF0000) {
+      break;
+    }
+    auto* heap = memory()->LookupHeap(slot);
+    uint32_t protect = 0;
+    if (!heap || !heap->QueryProtect(slot, &protect) ||
+        !(protect & kMemoryProtectRead)) {
       break;
     }
     auto* word = memory()->TranslateVirtual<xe::be<uint32_t>*>(slot);
@@ -2545,16 +2511,6 @@ void Emulator::WaitUntilExit() {
   while (true) {
     if (main_thread_) {
       xe::threading::Wait(main_thread_->thread(), false);
-    } else if (kernel::xna::XnaHost::Instance().running()) {
-      // A HOSTED TITLE HAS NO GUEST MAIN THREAD TO WAIT ON.
-      //
-      // With main_thread_ null this loop fell straight through and reported the
-      // title as exited the instant it launched, while the title was in fact
-      // running on the CLR. The host's own lifetime is the thing to wait on
-      // here; it has no waitable handle, so this polls it.
-      while (kernel::xna::XnaHost::Instance().running()) {
-        xe::threading::Sleep(std::chrono::milliseconds(100));
-      }
     }
 
     if (restoring_) {
@@ -2692,72 +2648,6 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
 
   // Allow xam to request module loads.
   auto xam = kernel_state()->GetKernelModule<kernel::xam::XamModule>("xam.xex");
-
-  // An XNA title has no guest module to load - its IL runs on the host CLR.
-  // The check belongs exactly here: late enough that the kernel and xam exist,
-  // because the OS table those titles call reads kernel_state() for profiles,
-  // content and the imgui drawer; early enough that no default.xex is demanded,
-  // because an XBLIG package has none. Detection needs a managed PE inside the
-  // package, which an ordinary 360 title never has.
-  {
-    kernel::xna::XnaPackageInfo xna_info;
-    // With xna_direct on this branch is not taken: the title arrives here
-    // already carrying the launcher as its module, so there is a real
-    // module to load below and no IL for the host to run.
-    if (!cvars::xna_direct && kernel::xna::IsXnaPackage(path, &xna_info)) {
-      title_id_ = xna_info.title_id;
-      // The kernel derives the title from the executable module, and a hosted
-      // title has none - so without this everything keyed on the title, content
-      // and profile storage included, works against title 0 rather than the
-      // real one. The package's content header is where it actually comes from.
-      kernel_state_->SetHostedTitleId(xna_info.title_id);
-      title_name_ = xna_info.display_name;
-      const size_t dot = title_name_.find_last_of('.');
-      if (dot != std::string::npos) {
-        title_name_ = title_name_.substr(0, dot);
-      }
-      XELOGI("Launching XNA title {} on the host CLR", title_name_);
-      if (!kernel::xna::LaunchXnaPackage(path)) {
-        return X_STATUS_UNSUCCESSFUL;
-      }
-
-      // ANNOUNCE THE LAUNCH. THE REST OF THE EMULATOR IS WAITING FOR IT.
-      //
-      // Returning success here without the announcement below left the emulator
-      // with no idea a title was running: on_launch is what sets
-      // emulator_thread_event_, and the emulator thread parks on that event
-      // forever, so the window title, Discord presence and everything else
-      // keyed on a running title stayed in the pre-launch state while the title
-      // itself ran perfectly on the CLR. The tail of the normal path does all
-      // of this; a hosted title needs the same, minus the parts that only exist
-      // for a guest module.
-      config::LoadGameConfig(fmt::format("{:08X}", title_id_.value()));
-      assert_true(game_config_load_callback_loop_next_index_ == SIZE_MAX);
-      game_config_load_callback_loop_next_index_ = 0;
-      while (game_config_load_callback_loop_next_index_ <
-             game_config_load_callbacks_.size()) {
-        game_config_load_callbacks_
-            [game_config_load_callback_loop_next_index_++]
-                ->PostGameConfigLoad();
-      }
-      game_config_load_callback_loop_next_index_ = SIZE_MAX;
-
-      kernel_state_->xam_state()->user_tracker()->AddTitleToPlayedList();
-      kernel_state_->xam_state()->user_tracker()->ClearProperties();
-      kernel_state_->xam_state()->user_tracker()->AddDefaultContexts();
-
-      RecordTitleLaunch(path);
-      on_launch(title_id_.value(), presence_title_name());
-
-      kernel_state()->GetXboxLiveAPI()->Init();
-      kernel_state()->xam_state()->StartPeriodicMaintenance();
-
-      // No guest main thread exists to resume - the title runs on its own
-      // managed thread from here. WaitUntilExit knows to wait on the host
-      // instead of on main_thread_.
-      return X_STATUS_SUCCESS;
-    }
-  }
 
   XELOGI("Loading module {}", module_path);
   auto module = kernel_state_->LoadUserModule(module_path);
@@ -3022,12 +2912,6 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   kernel_state()->GetXboxLiveAPI()->Init();
 
   kernel_state()->xam_state()->StartPeriodicMaintenance();
-
-  // Proves the host-to-kernel-export bridge that hosted XNA titles will use.
-  // It calls real exports, so it stays behind a switch.
-  if (cvars::xna_bridge_selftest) {
-    kernel::xna::XnaBridge::Instance().RunSelfTest();
-  }
 
   // Resume the main thread now.
   // If the debugger has requested a suspend this will just decrement the

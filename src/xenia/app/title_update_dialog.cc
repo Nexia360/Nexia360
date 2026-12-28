@@ -163,7 +163,7 @@ void TitleUpdateDialog::OnDraw(ImGuiIO& io) {
         import_conflicts_.clear();
       }
       ImGui::SameLine();
-      if (ImGui::Button("Cancel")) {
+      if (ImGui::Button("Cancel") || GamepadCloseRequested()) {
         import_conflicts_.clear();
       }
       ImGui::EndPopup();
@@ -329,7 +329,7 @@ void TitleUpdateDialog::OnDraw(ImGuiIO& io) {
           [window, path]() { window->RunTitle(path); });
     }
     ImGui::SameLine();
-    if (ImGui::Button("Cancel")) {
+    if (ImGui::Button("Cancel") || GamepadCloseRequested()) {
       ImGui::CloseCurrentPopup();
       Close();
     }

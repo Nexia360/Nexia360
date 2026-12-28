@@ -192,7 +192,12 @@ bool FriendApprovalUI::Draw() {
     }
 
     ImGui::Spacing();
-    ImGui::TextDisabled("A: Select");
+    ImGui::TextDisabled("A: Select | B/Back: Later");
+
+    if (!answered && input.ShouldClose()) {
+      answer = Answer::kLater;
+      answered = true;
+    }
 
     if (answered) {
       Respond(answer);

@@ -7,6 +7,8 @@
  ******************************************************************************
  */
 
+#include <algorithm>
+#include <atomic>
 #include <regex>
 
 #include "xenia/kernel/xam/content_manager.h"
@@ -385,6 +387,51 @@ void ProfileManager::Login(const uint64_t xuid, const uint8_t user_index,
   if (logged_profile) {
     logged_profile->LoadFriends();
   }
+  if (notify) {
+    ConnectSignedInUser();
+  }
+}
+
+void ProfileManager::ConnectSignedInUser() {
+  if (kernel_state_->is_title_open()) {
+    kernel_state_->GetXboxLiveAPI()->ConnectSignedInUser();
+  }
+}
+
+std::optional<GpdInfoProfile> ProfileManager::ReadSignedOutProfile(
+    uint64_t xuid, uint64_t* out_offline_xuid) {
+  const auto account =
+      std::ranges::find_if(accounts_, [xuid](const auto& entry) {
+        return entry.first == xuid ||
+               (entry.second.xuid_online && entry.second.xuid_online == xuid);
+      });
+  if (account == accounts_.cend()) {
+    return std::nullopt;
+  }
+  *out_offline_xuid = account->first;
+
+  static std::atomic<uint32_t> next_mount = 0;
+  const std::string mount = fmt::format("Peek{:08X}", next_mount++);
+  if (!MountProfile(account->first, mount)) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> data;
+  vfs::File* file = nullptr;
+  vfs::FileAction action;
+  if (kernel_state_->file_system()->OpenFile(
+          nullptr, fmt::format("{}:\\{:08X}.gpd", mount, kDashboardID),
+          vfs::FileDisposition::kOpen, vfs::FileAccess::kGenericRead, false,
+          true, &file, &action) == X_STATUS_SUCCESS) {
+    data.resize(file->entry()->size());
+    size_t read = 0;
+    file->ReadSync(std::span<uint8_t>(data.data(), data.size()), 0, &read);
+    file->Destroy();
+    data.resize(read);
+  }
+  DismountProfile(std::string_view(mount));
+
+  GpdInfoProfile gpd = data.empty() ? GpdInfoProfile() : GpdInfoProfile(data);
+  return gpd.IsValid() ? gpd : GpdInfoProfile();
 }
 
 void ProfileManager::Logout(const uint8_t user_index, bool notify) {
@@ -436,6 +483,9 @@ void ProfileManager::LoginMultiple(
 
   kernel_state_->BroadcastNotification(kXNotificationSystemSignInChanged,
                                        slots_mask);
+  if (!profiles.empty()) {
+    ConnectSignedInUser();
+  }
 }
 
 std::vector<uint64_t> ProfileManager::FindProfiles() const {
@@ -651,7 +701,14 @@ bool ProfileManager::CreateProfile(const X_XAMACCOUNTINFO* account_info,
     return false;
   }
 
-  return CreateAccount(xuid, account_info);
+  X_XAMACCOUNTINFO account = *account_info;
+  if (!account.IsLiveEnabled() || !account.xuid_online) {
+    SetDefaultXboxLiveEnabledAccountSettings(account);
+    if (!account.xuid_online) {
+      account.xuid_online = GenerateXuidOnline();
+    }
+  }
+  return CreateAccount(xuid, &account);
 }
 
 const X_XAMACCOUNTINFO* ProfileManager::GetAccount(const uint64_t xuid) {

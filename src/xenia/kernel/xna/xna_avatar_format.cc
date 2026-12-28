@@ -21,6 +21,10 @@
 #include "third_party/mspack/mspack.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/math.h"
+#include "xenia/gpu/texture_address.h"
+#include "xenia/gpu/texture_util.h"
+#include "xenia/gpu/xenos.h"
 
 namespace xe {
 namespace kernel {
@@ -48,6 +52,12 @@ constexpr uint32_t kHeadEntry = 2;
 constexpr uint32_t kMaleBodyEntry = 0;
 constexpr uint32_t kFemaleBodyEntry = 1;
 constexpr uint32_t kParamTexture = 1;
+constexpr uint32_t kParamPixelConstant = 3;
+constexpr uint32_t kUsageReflectivity = 25;
+constexpr uint32_t kUsageTransparency = 26;
+constexpr uint32_t kUsageRimLight = 27;
+constexpr uint32_t kShaderBodyTransparent = 1;
+constexpr uint32_t kShaderBodyShinyTransparent = 3;
 
 const uint8_t kMainSkeletonData[] = {
     0x47, 0x00, 0x00, 0x00, 0x02, 0x44, 0xED, 0x36, 0x5E, 0x39, 0x2E, 0xBF,
@@ -135,14 +145,14 @@ struct HeadLayer {
 };
 
 constexpr HeadLayer kHeadLayers[] = {
-    {5, kFeatureFacePaint, kLayerDecal, -1, -1},
+    {5, kFeatureFacePaint, kLayerMask, -1, -1},
+    {11, kFeatureEyeShadow, kLayerTone, kColorEyeShadow, -1},
+    {12, kFeatureMouth, kLayerFeature, kColorLips, 0},
+    {9, kFeatureEyes, kLayerFeature, kColorIris, 3},
+    {10, kFeatureEyes, kLayerFeature, kColorIris, 4},
     {6, kFeatureFacialHair, kLayerFeature, kColorFacialHair, -1},
     {7, kFeatureEyebrows, kLayerFeature, kColorEyebrow, 1},
     {8, kFeatureEyebrows, kLayerFeature, kColorEyebrow, 2},
-    {9, kFeatureEyes, kLayerFeature, kColorIris, 3},
-    {10, kFeatureEyes, kLayerFeature, kColorIris, 4},
-    {11, kFeatureEyeShadow, kLayerFeature, kColorEyeShadow, -1},
-    {12, kFeatureMouth, kLayerFeature, kColorLips, 0},
 };
 
 struct Bits {
@@ -525,6 +535,10 @@ bool ReadVertices(const Bits& b, size_t at, uint32_t uv_sets,
     } else {
       vertex.weights[0] = 1.0f;
     }
+    vertex.color[0] = float((source.color >> 16) & 0xFF) / 255.0f;
+    vertex.color[1] = float((source.color >> 8) & 0xFF) / 255.0f;
+    vertex.color[2] = float(source.color & 0xFF) / 255.0f;
+    vertex.color[3] = float(source.color >> 24) / 255.0f;
     for (uint32_t s = 0; s < kLayerCount; ++s) {
       if (s < uv_sets) {
         vertex.uv[s][0] = Half(source.uv[s * 2]);
@@ -893,8 +907,10 @@ void Sample(const Texture& texture, uint32_t slice, float u, float v,
 }
 
 void Shade(const Material& material, const float (*uv)[2],
-           const float normal[3], const Lighting& light, float out[4]) {
+           const float normal[3], const float vertex_color[4],
+           const float ambient[3], const ViewLights& lights, float out[4]) {
   float color[3] = {material.base[0], material.base[1], material.base[2]};
+  float reflection[3] = {};
   float alpha = 1.0f;
   for (uint32_t i = 0; i < kLayerCount; ++i) {
     const uint32_t kind = material.layer[i][0];
@@ -903,6 +919,10 @@ void Shade(const Material& material, const float (*uv)[2],
       continue;
     }
     const float* coord = uv[std::min(material.layer[i][1], kLayerCount - 1)];
+    const float sphere[2] = {0.5f + 0.5f * normal[0], 0.5f - 0.5f * normal[1]};
+    if (kind == kLayerReflection) {
+      coord = sphere;
+    }
     float s[4];
     Sample(*texture, material.layer[i][2], coord[0], coord[1],
            material.layer[i][3] != 0, s);
@@ -923,10 +943,16 @@ void Shade(const Material& material, const float (*uv)[2],
           break;
         case kLayerFeature: {
           const float feature =
-              std::min(1.0f, material.tint[i][k] * s[0] + s[1] + s[2]);
+              material.tint[i][k] * s[0] + s[1] + material.base[k] * s[2];
           color[k] += (feature - color[k]) * s[3];
           break;
         }
+        case kLayerReflection:
+          reflection[k] = s[k] * material.reflectivity;
+          break;
+        case kLayerTone:
+          color[k] += (material.tint[i][k] * s[0] - color[k]) * s[3];
+          break;
         default:
           break;
       }
@@ -935,14 +961,32 @@ void Shade(const Material& material, const float (*uv)[2],
       alpha = s[3];
     }
   }
-  const float diffuse = std::max(
-      0.0f, -(normal[0] * light.direction[0] + normal[1] * light.direction[1] +
-              normal[2] * light.direction[2]));
-  for (int k = 0; k < 3; ++k) {
-    out[k] = std::min(1.0f,
-                      color[k] * (light.ambient[k] + light.color[k] * diffuse));
+  float diffuse[kLightCount];
+  for (uint32_t l = 0; l < kLightCount; ++l) {
+    diffuse[l] = std::clamp(normal[0] * lights.direction[l][0] +
+                                normal[1] * lights.direction[l][1] +
+                                normal[2] * lights.direction[l][2],
+                            0.0f, 1.0f);
   }
-  out[3] = alpha;
+  const float edge = 1.0f - std::clamp(normal[2], 0.0f, 1.0f);
+  const float falloff = std::pow(std::max(edge, 1.0e-6f), material.rim[3]);
+  for (int k = 0; k < 3; ++k) {
+    float light = ambient[k];
+    for (uint32_t l = 0; l < kLightCount; ++l) {
+      light += lights.color[l][k] * diffuse[l];
+    }
+    out[k] = std::clamp(color[k] * vertex_color[k] * light +
+                            material.rim[k] * falloff + reflection[k],
+                        0.0f, 1.0f);
+  }
+  if (!material.head) {
+    alpha *= vertex_color[3];
+  }
+  if (material.transparent) {
+    alpha = alpha * (1.0f - material.transparency) + material.rim[2] * falloff +
+            reflection[2];
+  }
+  out[3] = std::clamp(alpha, 0.0f, 1.0f);
 }
 
 void PutBe32(std::vector<uint8_t>* v, uint32_t x) {
@@ -3364,13 +3408,58 @@ Material BuildMaterial(const Scene& scene, const Part& part, const Batch& batch,
       material.custom[c][k] = part.custom[c][k];
     }
   }
+  material.head = head;
+  material.transparent = batch.shader == kShaderBodyTransparent ||
+                         batch.shader == kShaderBodyShinyTransparent;
+  if (head) {
+    std::memcpy(material.custom[0], scene.colors[kColorFeature1],
+                sizeof(material.custom[0]));
+    std::memcpy(material.custom[1], scene.colors[kColorFeature2],
+                sizeof(material.custom[1]));
+    std::memcpy(material.custom[2], scene.colors[kColorSkin],
+                sizeof(material.custom[2]));
+  }
   const uint32_t expressions[5] = {expression.mouth, expression.left_eyebrow,
                                    expression.right_eyebrow,
                                    expression.left_eye, expression.right_eye};
-  uint32_t layer = 0;
+  const auto rank = [head](uint32_t usage) -> uint32_t {
+    if (!head) {
+      return usage;
+    }
+    uint32_t place = 0;
+    for (const HeadLayer& candidate : kHeadLayers) {
+      if (candidate.usage == usage) {
+        break;
+      }
+      ++place;
+    }
+    return place;
+  };
+  std::vector<const Param*> textures;
   for (const Param& param : batch.params) {
-    if (param.type != kParamTexture || layer >= kLayerCount) {
-      continue;
+    if (param.type == kParamTexture) {
+      textures.push_back(&param);
+    } else if (param.type == kParamPixelConstant) {
+      float value[4];
+      std::memcpy(value, param.data, sizeof(value));
+      if (param.usage == kUsageRimLight) {
+        std::memcpy(material.rim, value, sizeof(material.rim));
+      } else if (param.usage == kUsageTransparency) {
+        material.transparency = value[0];
+      } else if (param.usage == kUsageReflectivity) {
+        material.reflectivity = value[0];
+      }
+    }
+  }
+  std::stable_sort(textures.begin(), textures.end(),
+                   [&rank](const Param* a, const Param* b) {
+                     return rank(a->usage) < rank(b->usage);
+                   });
+  uint32_t layer = 0;
+  for (const Param* texture_param : textures) {
+    const Param& param = *texture_param;
+    if (layer >= kLayerCount) {
+      break;
     }
     const uint32_t index = param.data[0] & 0xFFFF;
     const uint32_t uv = (param.data[0] >> 16) & 0xFFFF;
@@ -3383,6 +3472,7 @@ Material BuildMaterial(const Scene& scene, const Part& part, const Batch& batch,
       kind = param.usage == 1   ? kLayerColor
              : param.usage == 2 ? kLayerMask
              : param.usage == 3 ? kLayerDecal
+             : param.usage == 4 ? kLayerReflection
                                 : kLayerNone;
       if (index < part.model->textures.size()) {
         texture = part.model->textures[index].get();
@@ -3423,16 +3513,38 @@ Material BuildMaterial(const Scene& scene, const Part& part, const Batch& batch,
 
 Lighting DefaultLighting() {
   Lighting light;
-  const float direction[3] = {0.3f, -1.0f, -0.5f};
-  const float length =
-      std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] +
-                direction[2] * direction[2]);
+  const float direction[3] = {-0.5f, -0.6123f, -0.6123f};
   for (int k = 0; k < 3; ++k) {
-    light.direction[k] = direction[k] / length;
-    light.color[k] = 0.6f;
-    light.ambient[k] = 0.45f;
+    light.direction[k] = direction[k];
+    light.color[k] = 0.4f;
+    light.ambient[k] = 0.55f;
   }
   return light;
+}
+
+ViewLights BuildViewLights(const float* light_color,
+                           const float* light_direction, const Matrix& view) {
+  ViewLights lights = {{{0.0f, 0.0f, 0.0f, 0.0f},
+                        {0.342f, 0.0f, -0.94f, 0.0f},
+                        {1.0f, 0.0f, 0.0f, 0.0f}},
+                       {{0.0f, 0.0f, 0.0f, 1.0f},
+                        {0.2f, 0.1f, 0.05f, 1.0f},
+                        {0.1f, 0.1f, 0.2f, 1.0f}}};
+  for (int k = 0; k < 3; ++k) {
+    lights.color[0][k] = light_color[k];
+    lights.direction[0][k] =
+        -(light_direction[0] * view[k] + light_direction[1] * view[4 + k] +
+          light_direction[2] * view[8 + k]);
+  }
+  for (auto& direction : lights.direction) {
+    const float length =
+        std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] +
+                  direction[2] * direction[2]);
+    for (int k = 0; k < 3; ++k) {
+      direction[k] = length > 0.0f ? direction[k] / length : 0.0f;
+    }
+  }
+  return lights;
 }
 
 void UnpackNormal(uint32_t packed, float out[3]) { DecodeNormal(packed, out); }
@@ -3468,6 +3580,7 @@ void SkinBatch(const Batch& batch, const Matrix* skin,
       result.normal[c] = unit * facing;
       result.position[c] = (position[c] - unit * inset) * facing;
     }
+    std::memcpy(result.color, vertex.color, sizeof(result.color));
     std::memcpy(result.uv, vertex.uv, sizeof(result.uv));
   }
 }
@@ -3477,6 +3590,11 @@ void FillMaterialConstants(const Material& material, GpuConstants* out) {
   std::memcpy(out->custom, material.custom, sizeof(out->custom));
   std::memcpy(out->tint, material.tint, sizeof(out->tint));
   std::memcpy(out->layer, material.layer, sizeof(out->layer));
+  std::memcpy(out->rim, material.rim, sizeof(out->rim));
+  out->surface[0] = material.transparency;
+  out->surface[1] = material.reflectivity;
+  out->surface[2] = material.transparent ? 1.0f : 0.0f;
+  out->surface[3] = material.head ? 1.0f : 0.0f;
 }
 
 void RenderPreview(const Scene& scene, const Matrix* local,
@@ -3506,6 +3624,8 @@ void RenderPreview(const Scene& scene, const Matrix* local,
     SkinMatrices(scene.carryable->skeleton, carry_local, carry_skin);
   }
   const Lighting light = DefaultLighting();
+  const ViewLights lights =
+      BuildViewLights(light.color, light.direction, Identity());
   const float facing = yaw + 3.14159265f;
   const float cosine = std::cos(facing);
   const float sine = std::sin(facing);
@@ -3547,6 +3667,9 @@ void RenderPreview(const Scene& scene, const Matrix* local,
                                float(height) / ((high[1] - low[1]) * 1.08f));
   const float center_x = (low[0] + high[0]) * 0.5f;
   const float center_y = (low[1] + high[1]) * 0.5f;
+  std::stable_partition(
+      prepared.begin(), prepared.end(),
+      [](const Prepared& entry) { return !entry.material.transparent; });
   std::vector<float> depth(size_t(width) * height, -1e30f);
   for (const Prepared& entry : prepared) {
     const auto& vertices = entry.vertices;
@@ -3613,8 +3736,22 @@ void RenderPreview(const Scene& scene, const Matrix* local,
           for (int c = 0; c < 3; ++c) {
             normal[c] = length > 0.0f ? normal[c] / length : 0.0f;
           }
+          float vertex_color[4];
+          for (int c = 0; c < 4; ++c) {
+            vertex_color[c] =
+                w0 * v[0]->color[c] + w1 * v[1]->color[c] + w2 * v[2]->color[c];
+          }
           float color[4];
-          Shade(entry.material, uv, normal, light, color);
+          Shade(entry.material, uv, normal, vertex_color, light.ambient, lights,
+                color);
+          if (entry.material.transparent) {
+            for (int c = 0; c < 3; ++c) {
+              uint8_t& out = (*rgba)[pixel * 4 + c];
+              out = uint8_t(color[c] * color[3] * 255.0f +
+                            float(out) * (1.0f - color[3]) + 0.5f);
+            }
+            continue;
+          }
           if (color[3] < 0.5f) {
             continue;
           }
@@ -3715,6 +3852,9 @@ void EncodeColorBlock(const uint8_t pixels[16][4], bool opaque, uint8_t* out) {
   uint8_t low[3] = {255, 255, 255};
   uint8_t high[3] = {0, 0, 0};
   for (int i = 0; i < 16; ++i) {
+    if (!opaque && pixels[i][3] < 128) {
+      continue;
+    }
     for (int k = 0; k < 3; ++k) {
       low[k] = std::min(low[k], pixels[i][k]);
       high[k] = std::max(high[k], pixels[i][k]);
@@ -3736,6 +3876,9 @@ void EncodeColorBlock(const uint8_t pixels[16][4], bool opaque, uint8_t* out) {
       c0 = uint16_t(c1 + 1);
     }
   }
+  if (!opaque && c0 > c1) {
+    std::swap(c0, c1);
+  }
   uint8_t ends[4][3];
   const auto unpack = [](uint16_t c, uint8_t* rgb) {
     rgb[0] = uint8_t(((c >> 11) & 31) * 255 / 31);
@@ -3745,14 +3888,19 @@ void EncodeColorBlock(const uint8_t pixels[16][4], bool opaque, uint8_t* out) {
   unpack(c0, ends[0]);
   unpack(c1, ends[1]);
   for (int k = 0; k < 3; ++k) {
-    ends[2][k] = uint8_t((2 * ends[0][k] + ends[1][k]) / 3);
+    ends[2][k] = opaque ? uint8_t((2 * ends[0][k] + ends[1][k]) / 3)
+                        : uint8_t((ends[0][k] + ends[1][k]) / 2);
     ends[3][k] = uint8_t((ends[0][k] + 2 * ends[1][k]) / 3);
   }
   uint32_t indices = 0;
   for (int i = 0; i < 16; ++i) {
+    if (!opaque && pixels[i][3] < 128) {
+      indices |= 3u << (2 * i);
+      continue;
+    }
     uint32_t best = 0;
     int32_t best_error = INT32_MAX;
-    for (uint32_t e = 0; e < 4; ++e) {
+    for (uint32_t e = 0; e < (opaque ? 4u : 3u); ++e) {
       int32_t error = 0;
       for (int k = 0; k < 3; ++k) {
         const int32_t d = int32_t(pixels[i][k]) - int32_t(ends[e][k]);
@@ -3853,7 +4001,11 @@ bool EncodeTextureSlice(const uint8_t* rgba, uint32_t format, uint32_t width,
       }
       uint8_t packed[16] = {};
       if (dxt1) {
-        EncodeColorBlock(pixels, true, packed);
+        bool opaque = true;
+        for (const auto& pixel : pixels) {
+          opaque = opaque && pixel[3] >= 128;
+        }
+        EncodeColorBlock(pixels, opaque, packed);
       } else {
         EncodeColorBlock(pixels, true, packed + 8);
         if (dxt5) {
@@ -3875,6 +4027,172 @@ bool EncodeTextureSlice(const uint8_t* rgba, uint32_t format, uint32_t width,
       }
       std::memcpy(out + d, packed, block);
     }
+  }
+  return true;
+}
+
+namespace {
+
+struct BlockShape {
+  uint32_t pixels = 4;
+  uint32_t bytes_log2 = 4;
+};
+
+bool ShapeOf(uint32_t format, BlockShape* out) {
+  switch (format & 0x3F) {
+    case 0x06:
+      *out = {1, 2};
+      return true;
+    case 0x12:
+      *out = {4, 3};
+      return true;
+    case 0x13:
+    case 0x14:
+      *out = {4, 4};
+      return true;
+    default:
+      return false;
+  }
+}
+
+gpu::texture_util::TextureGuestLayout MipLayout(uint32_t format, uint32_t width,
+                                                uint32_t height,
+                                                uint32_t levels) {
+  return gpu::texture_util::GetGuestTextureLayout(
+      gpu::xenos::DataDimension::k2DOrStacked, xe::align(width, 32u) >> 5,
+      width, height, 1, (format & kFormatTiled) != 0,
+      gpu::xenos::TextureFormat(format & 0x3F), true, true, levels - 1);
+}
+
+}  // namespace
+
+MipChain MeasureMipChain(uint32_t format, uint32_t width, uint32_t height) {
+  MipChain chain;
+  BlockShape shape;
+  if (!ShapeOf(format, &shape) || std::min(width, height) <= 16) {
+    return chain;
+  }
+  chain.levels = xe::log2_floor(std::max(width, height)) + 1;
+  const auto layout = MipLayout(format, width, height, chain.levels);
+  const uint32_t last = std::min(chain.levels - 1, layout.packed_level);
+  chain.bytes = layout.mip_offsets_bytes[last] +
+                layout.mips[last].array_slice_stride_bytes;
+  return chain;
+}
+
+bool WriteMipChain(const uint8_t* base, size_t base_size, uint32_t format,
+                   uint32_t width, uint32_t height, uint8_t* out,
+                   size_t out_size) {
+  BlockShape shape;
+  const MipChain chain = MeasureMipChain(format, width, height);
+  if (chain.levels < 2 || chain.bytes > out_size || !ShapeOf(format, &shape)) {
+    return false;
+  }
+  const bool tiled = (format & kFormatTiled) != 0;
+  const uint32_t block_bytes = 1u << shape.bytes_log2;
+  const auto layout = MipLayout(format, width, height, chain.levels);
+
+  uint32_t pitch = 0;
+  std::vector<uint8_t> blocks(TextureSliceBytes(format, width, height, &pitch));
+  const uint32_t base_wide = pitch / block_bytes;
+  const uint32_t base_high = uint32_t(blocks.size() / pitch);
+  uint32_t base_pitch = xe::align(base_wide, 32u);
+  if (!tiled && size_t(base_pitch) * block_bytes * base_high > base_size) {
+    base_pitch = base_wide;
+  }
+  for (uint32_t y = 0; y < base_high; ++y) {
+    for (uint32_t x = 0; x < base_wide; ++x) {
+      const size_t from =
+          tiled ? size_t(gpu::texture_address::Tiled2D(
+                      int32_t(x), int32_t(y), base_pitch, shape.bytes_log2))
+                : (size_t(y) * base_pitch + x) * block_bytes;
+      if (from + block_bytes > base_size) {
+        return false;
+      }
+      std::memcpy(blocks.data() + size_t(y) * pitch + size_t(x) * block_bytes,
+                  base + from, block_bytes);
+    }
+  }
+  std::vector<uint8_t> source(size_t(width) * height * 4);
+  if (!DecodeSlice(blocks.data(), blocks.size(), format, width, height, pitch,
+                   source.data())) {
+    return false;
+  }
+
+  std::memset(out, 0, chain.bytes);
+  const bool punch_through = (format & 0x3F) == 0x12;
+  std::vector<uint8_t> level;
+  uint32_t w = width;
+  uint32_t h = height;
+  for (uint32_t l = 1; l < chain.levels; ++l) {
+    const uint32_t above_w = w;
+    const uint32_t above_h = h;
+    w = std::max(w >> 1, 1u);
+    h = std::max(h >> 1, 1u);
+    level.assign(size_t(w) * h * 4, 0);
+    for (uint32_t y = 0; y < h; ++y) {
+      for (uint32_t x = 0; x < w; ++x) {
+        uint32_t sum[4] = {};
+        uint32_t opaque_sum[3] = {};
+        uint32_t opaque_count = 0;
+        for (uint32_t k = 0; k < 4; ++k) {
+          const uint32_t sx = std::min(x * 2 + (k & 1), above_w - 1);
+          const uint32_t sy = std::min(y * 2 + (k >> 1), above_h - 1);
+          const uint8_t* p = source.data() + (size_t(sy) * above_w + sx) * 4;
+          for (uint32_t c = 0; c < 4; ++c) {
+            sum[c] += p[c];
+          }
+          if (p[3] >= 128) {
+            ++opaque_count;
+            for (uint32_t c = 0; c < 3; ++c) {
+              opaque_sum[c] += p[c];
+            }
+          }
+        }
+        uint8_t* d = level.data() + (size_t(y) * w + x) * 4;
+        for (uint32_t c = 0; c < 4; ++c) {
+          d[c] = uint8_t(sum[c] / 4);
+        }
+        if (punch_through && opaque_count) {
+          for (uint32_t c = 0; c < 3; ++c) {
+            d[c] = uint8_t(opaque_sum[c] / opaque_count);
+          }
+        }
+      }
+    }
+    blocks.assign(TextureSliceBytes(format, w, h, &pitch), 0);
+    if (!EncodeTextureSlice(level.data(), format, w, h, pitch, blocks.data(),
+                            blocks.size())) {
+      return false;
+    }
+    const uint32_t stored = std::min(l, layout.packed_level);
+    uint32_t left = 0;
+    uint32_t top = 0;
+    uint32_t front = 0;
+    gpu::texture_util::GetPackedMipOffset(
+        width, height, 1, gpu::xenos::TextureFormat(format & 0x3F), l, left,
+        top, front);
+    const uint32_t row_bytes = layout.mips[stored].row_pitch_bytes;
+    const uint32_t wide = pitch / block_bytes;
+    const uint32_t high = uint32_t(blocks.size() / pitch);
+    for (uint32_t y = 0; y < high; ++y) {
+      for (uint32_t x = 0; x < wide; ++x) {
+        const size_t to =
+            layout.mip_offsets_bytes[stored] +
+            (tiled ? size_t(gpu::texture_address::Tiled2D(
+                         int32_t(left + x), int32_t(top + y),
+                         row_bytes / block_bytes, shape.bytes_log2))
+                   : size_t(top + y) * row_bytes +
+                         size_t(left + x) * block_bytes);
+        if (to + block_bytes > chain.bytes) {
+          return false;
+        }
+        std::memcpy(out + to,
+                    blocks.data() + size_t(y) * pitch + size_t(x) * block_bytes,
+                    block_bytes);
+      }
+    }
+    source.swap(level);
   }
   return true;
 }

@@ -1052,6 +1052,13 @@ std::string SafeFileName(const std::string& name) {
 
 }  // namespace
 
+std::string PlainFlashName(const std::string& name) {
+  constexpr std::string_view kPrefix = "$flash_";
+  return name.size() > kPrefix.size() && name.starts_with(kPrefix)
+             ? name.substr(kPrefix.size())
+             : name;
+}
+
 std::filesystem::path DefaultAssetDirectory() {
   return xe::filesystem::GetDashboardFolder() / "UI";
 }
@@ -1217,21 +1224,14 @@ AssetInstallReport ExtractFlashFiles(const std::filesystem::path& image_path,
       report.missing.push_back(file.name);
       continue;
     }
-    // An older chip must not take a module back past the system update, so
-    // where the copy already here is newer the chip's goes in as $flash_<name>
-    // - where the loader looks after the plain name - rather than over it.
-    // EVERY file comes off the chip either way: which name it lands under is
-    // the only thing the version decides, never whether it is written.
-    std::string name = file.name;
+    const std::string name = PlainFlashName(file.name);
     const uint32_t version = XexVersionOf(data);
     if (version) {
       std::vector<uint8_t> current;
-      if (ReadWholeFile(out_dir / file.name, &current) &&
-          XexVersionOf(current) > version) {
-        name = "$flash_" + file.name;
-        report.text += "Flash: the " + file.name +
-                       " already here is newer, so the chip's went in as " +
-                       name + "\n";
+      if (ReadWholeFile(out_dir / name, &current) &&
+          XexVersionOf(current) >= version) {
+        report.text += "Flash: kept the " + name + " already here\n";
+        continue;
       }
     }
     if (!WriteWholeFile(out_dir / name, data.data(), data.size())) {
@@ -1502,9 +1502,97 @@ const std::vector<std::string>& SystemUpdatePackageNames() {
     for (const UpdateResource& resource : kUpdateResources) {
       out.push_back(std::string(resource.out_name) + ".xzp");
     }
+    for (const ModuleSpec& spec : ModuleSpecs()) {
+      if (spec.module == "dash") {
+        continue;
+      }
+      for (const ResourceSpec& take : spec.take) {
+        out.push_back(take.out_name + ".xzp");
+      }
+    }
+    out.push_back("skin.xur");
     return out;
   }();
   return names;
+}
+
+AssetInstallReport InstallFromDashboardModules(
+    const std::filesystem::path& dashboard,
+    const std::filesystem::path& out_dir, bool replace) {
+  AssetInstallReport report;
+  std::error_code ec;
+  for (const ModuleSpec& spec : ModuleSpecs()) {
+    if (spec.module == "dash") {
+      continue;
+    }
+    bool wanted = replace;
+    for (const ResourceSpec& take : spec.take) {
+      wanted |=
+          !std::filesystem::exists(out_dir / (take.out_name + ".xzp"), ec);
+    }
+    if (spec.module == "huduiskin") {
+      wanted |= !std::filesystem::exists(out_dir / "skin.xur", ec);
+    }
+    const auto path = dashboard / (spec.module + ".xex");
+    if (!wanted || !std::filesystem::exists(path, ec)) {
+      continue;
+    }
+
+    std::vector<uint8_t> image;
+    std::vector<uint8_t> flat;
+    XexHeader header;
+    if (!ReadWholeFile(path, &image) ||
+        !ParseXexHeader(image.data(), image.size(), &header) ||
+        MatchModule(header) != &spec ||
+        !FlattenXex(image.data(), image.size(), header, &flat)) {
+      XELOGE("xui assets: {} could not be read", xe::path_to_utf8(path));
+      report.missing.push_back(spec.module);
+      continue;
+    }
+    std::filesystem::create_directories(out_dir, ec);
+
+    for (const ResourceSpec& take : spec.take) {
+      const auto resource = std::find_if(
+          header.resources.begin(), header.resources.end(),
+          [&take](const XexResource& e) { return e.name == take.resource; });
+      if (resource == header.resources.end() ||
+          resource->address < header.load_address ||
+          size_t(resource->address - header.load_address) + resource->size >
+              flat.size()) {
+        report.missing.push_back(spec.module + "/" + take.resource);
+        continue;
+      }
+      const uint8_t* data =
+          flat.data() + (resource->address - header.load_address);
+      if (!WriteWholeFile(out_dir / (take.out_name + ".xzp"), data,
+                          resource->size)) {
+        report.missing.push_back(spec.module + "/" + take.resource);
+        continue;
+      }
+      ++report.package_count;
+      if (take.out_name == "huduiskin") {
+        Package package;
+        const PackageEntry* skin = nullptr;
+        if (package.LoadFromMemory({data, data + resource->size})) {
+          skin = package.Find("skin.xur");
+        }
+        if (!skin ||
+            !WriteWholeFile(out_dir / "skin.xur", skin->data, skin->size)) {
+          report.missing.push_back("skin.xur");
+        }
+      }
+    }
+  }
+
+  report.ok = report.package_count != 0;
+  if (report.ok) {
+    report.text = fmt::format("Console UI: {} package(s) from the dashboard\n",
+                              report.package_count);
+  }
+  for (const auto& name : report.missing) {
+    report.text += "Console UI: FAILED - " + name + "\n";
+  }
+  return report;
 }
 
 AssetInstallReport InstallFromSystemUpdate(

@@ -1609,7 +1609,9 @@ bool AnswerNexiaHub(XHttpHandle* request, const std::string& verb,
         std::strtoul(params.Get("title").c_str(), nullptr, 16));
     const std::string update = params.Get("update");
     const std::string hash = params.Get("hash");
-    const HubJoinTarget target = FindHubJoinTarget(title_id, update, hash);
+    const uint64_t inviter = params.Xuid("target");
+    const HubJoinTarget target =
+        FindHubJoinTarget(title_id, update, hash, inviter);
     if (route == "joinable") {
       AnswerWith(
           request, 200, "OK",
@@ -1617,12 +1619,11 @@ bool AnswerNexiaHub(XHttpHandle* request, const std::string& verb,
                       target.ok ? "true" : "false", JsonString(target.reason)));
       return true;
     }
-    const uint64_t inviter = params.Xuid("target");
     const bool can = target.ok && inviter;
     AnswerWith(request, 200, "OK",
                fmt::format("{{\"started\":{},\"reason\":{}}}",
                            can ? "true" : "false", JsonString(target.reason)));
-    if (can && !StartHubJoin(inviter, title_id, update, hash)) {
+    if (can && !StartHubJoin(inviter, title_id, target)) {
       XELOGE("XHttp: Join Game into {:08X} for {:016X} did not start", title_id,
              inviter);
     }

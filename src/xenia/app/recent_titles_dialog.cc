@@ -107,7 +107,7 @@ RecentTitlesDialog::RecentTitlesDialog(ui::ImGuiDrawer* imgui_drawer,
     : ui::ImGuiDialog(imgui_drawer),
       emulator_window_(emulator_window),
       mode_(mode),
-      entries_(emulator_window->recently_launched_titles()),
+      entries_(emulator_window->listed_titles()),
       sort_(static_cast<Sort>(last_sort)) {
   ApplySort();
   selected_ = 0;
@@ -136,7 +136,7 @@ void RecentTitlesDialog::ApplySort() {
 
   // The window's list is most recent first; every sort starts from it, so ties
   // (same time, same name) keep that order.
-  entries_ = emulator_window_->recently_launched_titles();
+  entries_ = emulator_window_->listed_titles();
   switch (sort_) {
     case Sort::kRecent:
       break;

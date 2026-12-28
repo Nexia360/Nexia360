@@ -91,6 +91,11 @@ static_assert(IsSystemTitle(kDashboardID));  // Dashboard check
 static_assert(!IsSystemTitle(0x4D5308BC));   // Non-XBLA Game
 static_assert(!IsSystemTitle(0x5841089A));   // XBLA Game
 
+inline constexpr bool IsListedGame(const uint32_t title_id,
+                                   const bool has_name) {
+  return has_name && title_id != kDashboardID && title_id != kAvatarEditorID;
+}
+
 inline constexpr bool IsOriginalXboxTitle(const uint32_t title_id) {
   if (!IsValidGameId(title_id)) {
     return true;

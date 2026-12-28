@@ -10,6 +10,7 @@
 #include "xenia/kernel/xam/ui/create_profile_ui.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/XLiveAPI.h"
+#include "xenia/kernel/xam/ui/gamercard_ui.h"
 #include "xenia/kernel/xam/user_settings.h"
 #include "xenia/ui/keyboard_ui.h"
 #include "xenia/ui/resources.h"
@@ -18,6 +19,205 @@ namespace xe {
 namespace kernel {
 namespace xam {
 namespace ui {
+
+namespace {
+
+bool CreateProfileFromArgs(Emulator* emulator, CreateProfileUIArgs& args,
+                           bool sign_in, uint64_t* out_xuid) {
+  auto profile_manager =
+      emulator->kernel_state()->xam_state()->profile_manager();
+
+  uint32_t reserved_flags = 0;
+
+  if (args.live_enabled) {
+    reserved_flags |= X_XAMACCOUNTINFO::AccountReservedFlags::kLiveEnabled;
+  }
+
+  uint64_t created_profile_xuid = 0;
+
+  bool created = profile_manager->CreateProfile(
+      std::string(args.gamertag), sign_in, args.migration, reserved_flags,
+      &created_profile_xuid);
+
+  if (!created) {
+    return false;
+  }
+
+  if (args.migration) {
+    emulator->DataMigration(0xB13EBABEBABEBABE);
+  }
+
+  // Update gamerpic on profile creation.
+  // If 4 profiles are signed in then we must sign out last profile in order
+  // to update newly created profile gamerpic.
+  uint64_t last_user_profile_xuid = 0;
+  const uint8_t last_user_index = XUserMaxUserCount - 1;
+
+  if (profile_manager->SignedInProfilesCount() == XUserMaxUserCount) {
+    auto last_user_profile = profile_manager->GetProfile(last_user_index);
+
+    last_user_profile_xuid = last_user_profile->xuid();
+
+    profile_manager->Logout(last_user_index);
+    last_user_profile = nullptr;
+  }
+
+  profile_manager->Login(created_profile_xuid);
+
+  const auto created_user_profile =
+      profile_manager->GetProfile(created_profile_xuid);
+
+  if (args.live_enabled) {
+    kernel_state()->xam_state()->user_tracker()->SetupDefaultProfileSettings(
+        created_profile_xuid);
+  }
+
+  if (args.downloaded_gamerpics.valid() && args.gamerpic_key.has_value()) {
+    const gamerpics_pair gamerpics = args.downloaded_gamerpics.get();
+    const GamerPictureKey key = args.gamerpic_key.value();
+
+    const auto user_tracker = kernel_state()->xam_state()->user_tracker();
+
+    user_tracker->UpdateUserGamerpic(
+        created_user_profile->xuid(), key.GetTitleId(), key.GetBigTileId(),
+        key.GetSmallTileId(), gamerpics.first, gamerpics.second);
+
+    if (!sign_in) {
+      const uint8_t created_user_index =
+          emulator->kernel_state()
+              ->xam_state()
+              ->GetUserIndexAssignedToProfileFromXUID(created_profile_xuid);
+
+      profile_manager->Logout(created_user_index);
+    }
+  }
+
+  if (last_user_profile_xuid) {
+    profile_manager->Login(last_user_profile_xuid);
+  }
+
+  if (out_xuid) {
+    *out_xuid = created_profile_xuid;
+  }
+  return true;
+}
+
+}  // namespace
+
+CreateProfileUI::~CreateProfileUI() { CloseConsoleScreen(); }
+
+void CreateProfileUI::CloseConsoleScreen() {
+  if (!screen_) {
+    return;
+  }
+  if (auto* overlay = xui::SharedOverlay()) {
+    overlay->Remove(screen_.get());
+  }
+  screen_.reset();
+}
+
+void CreateProfileUI::AskForName(const std::string& title) {
+  create_profile_args_.keyboard_open = true;
+  auto* keyboard = xe::ui::KeyboardDialog::ShowKeyboard(
+      imgui_drawer(), title, std::string(create_profile_args_.gamertag),
+      xe::ui::KeyboardDialog::InputType::kText, nullptr, "CreateProfileUI",
+      "OnScreenKeyboard");
+  keyboard->set_close_callback([this, keyboard]() {
+    auto& args = create_profile_args_;
+    args.keyboard_open = false;
+    if (keyboard->was_cancelled()) {
+      pending_close_ = true;
+      return;
+    }
+    const std::string& result = keyboard->result_text();
+    args.valid_gamertag = emulator_->kernel_state()
+                              ->xam_state()
+                              ->profile_manager()
+                              ->IsGamertagValid(result);
+    xe::string_util::copy_truncating(args.gamertag, result,
+                                     sizeof(args.gamertag));
+  });
+}
+
+void CreateProfileUI::DrawConsoleScreens(ImGuiIO& io) {
+  auto& args = create_profile_args_;
+  if (args.keyboard_open) {
+    return;
+  }
+
+  if (!screen_) {
+    if (!args.valid_gamertag) {
+      AskForName(args.gamertag[0]
+                     ? "Use 1-15 letters and numbers, starting with a letter"
+                     : "Enter Profile Name");
+      return;
+    }
+    screen_ = std::make_unique<xui::CreateProfileScreen>(args.gamertag);
+    auto* overlay = xui::SharedOverlay();
+    if (!overlay || !overlay->Push(screen_.get())) {
+      screen_.reset();
+      use_console_screens_ = false;
+      return;
+    }
+    picture_shown_ = false;
+    imgui_drawer()->CloseInputGate();
+    return;
+  }
+
+  if (!picture_shown_ && args.downloaded_gamerpics.valid() &&
+      args.downloaded_gamerpics.wait_for(0s) == std::future_status::ready) {
+    screen_->SetGamerPicture(args.downloaded_gamerpics.get().first);
+    picture_shown_ = true;
+  }
+
+  const auto& input =
+      imgui_drawer()->GetFocusManager()->XamInputFocus("CreateProfileUI");
+  if (input.NavUp() || ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
+    screen_->MoveFocus(-1);
+  }
+  if (input.NavDown() || ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
+    screen_->MoveFocus(1);
+  }
+  if (input.Activated() || ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+      ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
+    screen_->Activate();
+  } else if (input.ShouldClose() ||
+             ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    screen_->Cancel();
+  }
+
+  using Choice = xui::CreateProfileScreen::Choice;
+  const Choice choice = screen_->choice();
+  if (choice == Choice::kPending) {
+    return;
+  }
+  CloseConsoleScreen();
+
+  if (choice == Choice::kBack) {
+    args.valid_gamertag = false;
+    AskForName("Enter Profile Name");
+    return;
+  }
+
+  auto profile_manager =
+      emulator_->kernel_state()->xam_state()->profile_manager();
+  const uint32_t signed_in = profile_manager->SignedInProfilesCount();
+  const bool customize =
+      choice == Choice::kCustomize && signed_in < XUserMaxUserCount;
+
+  uint64_t xuid = 0;
+  const bool created =
+      CreateProfileFromArgs(emulator_, args, customize || !signed_in, &xuid);
+  pending_close_ = true;
+  imgui_drawer()->GetFocusManager()->UIDropFocus("CreateProfileUI");
+  if (!created) {
+    xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer(), "Create Profile",
+                                        "The profile could not be saved.");
+  } else if (customize) {
+    new GamercardUI(emulator_->display_window(), imgui_drawer(),
+                    emulator_->kernel_state(), xuid);
+  }
+}
 
 void CreateProfileUI::OnDraw(ImGuiIO& io) {
   auto* drawer = imgui_drawer();
@@ -30,6 +230,18 @@ void CreateProfileUI::OnDraw(ImGuiIO& io) {
       focus_manager->UIDropFocus("CreateProfileUI");
       Close();
     }
+    return;
+  }
+
+  if (!started_) {
+    started_ = true;
+    use_console_screens_ = xui::CreateProfileScreen::IsInstalled();
+    if (use_console_screens_) {
+      focus_manager->UISetFocus("CreateProfileUI");
+    }
+  }
+  if (use_console_screens_) {
+    DrawConsoleScreens(io);
     return;
   }
 
@@ -173,76 +385,8 @@ bool xeDrawCreateProfile(xe::ui::ImGuiDrawer* imgui_drawer, Emulator* emulator,
 
   ImGui::BeginDisabled(!args.valid_gamertag);
   if (ImGui::Button("Create", half_width_btn)) {
-    bool autologin = (profile_manager->GetAccountCount() == 0);
-
-    uint32_t reserved_flags = 0;
-
-    if (args.live_enabled) {
-      reserved_flags |= X_XAMACCOUNTINFO::AccountReservedFlags::kLiveEnabled;
-    }
-
-    uint64_t created_profile_xuid = 0;
-
-    bool created = profile_manager->CreateProfile(
-        std::string(args.gamertag), autologin, args.migration, reserved_flags,
-        &created_profile_xuid);
-
-    if (created && args.migration) {
-      emulator->DataMigration(0xB13EBABEBABEBABE);
-    }
-
-    // Update gamerpic on profile creation.
-    // If 4 profiles are signed in then we must sign out last profile in order
-    // to update newly created profile gamerpic.
-    if (created) {
-      uint64_t last_user_profile_xuid = 0;
-      const uint8_t last_user_index = XUserMaxUserCount - 1;
-
-      if (profile_manager->SignedInProfilesCount() == XUserMaxUserCount) {
-        auto last_user_profile = profile_manager->GetProfile(last_user_index);
-
-        last_user_profile_xuid = last_user_profile->xuid();
-
-        profile_manager->Logout(last_user_index);
-        last_user_profile = nullptr;
-      }
-
-      profile_manager->Login(created_profile_xuid);
-
-      const auto created_user_profile =
-          profile_manager->GetProfile(created_profile_xuid);
-
-      if (args.live_enabled) {
-        kernel_state()
-            ->xam_state()
-            ->user_tracker()
-            ->SetupDefaultProfileSettings(created_profile_xuid);
-      }
-
-      if (args.downloaded_gamerpics.valid() && args.gamerpic_key.has_value()) {
-        const gamerpics_pair gamerpics = args.downloaded_gamerpics.get();
-        const GamerPictureKey key = args.gamerpic_key.value();
-
-        const auto user_tracker = kernel_state()->xam_state()->user_tracker();
-
-        user_tracker->UpdateUserGamerpic(
-            created_user_profile->xuid(), key.GetTitleId(), key.GetBigTileId(),
-            key.GetSmallTileId(), gamerpics.first, gamerpics.second);
-
-        if (!autologin) {
-          const uint8_t created_user_index =
-              emulator->kernel_state()
-                  ->xam_state()
-                  ->GetUserIndexAssignedToProfileFromXUID(created_profile_xuid);
-
-          profile_manager->Logout(created_user_index);
-        }
-      }
-
-      if (last_user_profile_xuid) {
-        profile_manager->Login(last_user_profile_xuid);
-      }
-    }
+    CreateProfileFromArgs(emulator, args,
+                          profile_manager->GetAccountCount() == 0, nullptr);
     std::ranges::fill(args.gamertag, '\0');
     ImGui::CloseCurrentPopup();
   }

@@ -186,12 +186,6 @@ class KernelState {
 
   xex2_opt_execution_info* GetExecutionInfo() const;
   uint32_t title_id() const;
-
-  // Names the running title when there is no executable module to read it
-  // from, which is how a hosted XNA title runs. Zero restores the normal
-  // behaviour.
-  void SetHostedTitleId(uint32_t title_id) { hosted_title_id_ = title_id; }
-  uint32_t hosted_title_id() const { return hosted_title_id_; }
   bool is_title_open() const;
   static bool is_title_system_type(uint32_t title_id);
   XNKEY* title_lan_key() const;
@@ -313,6 +307,7 @@ class KernelState {
   }
 
   X_RESULT ApplyTitleUpdate(const object_ref<UserModule> title_module);
+  bool title_update_applied() const { return title_update_applied_; }
   // Terminates a title: Unloads all modules, and kills all guest threads.
   // This DOES NOT RETURN if called from a guest thread!
   void TerminateTitle(bool clear_handles = true);
@@ -416,6 +411,7 @@ class KernelState {
   // Library path currently mounted as UPDATE:, so loading a later module does
   // not tear down a mount the running title is still reading from.
   std::filesystem::path mounted_title_update_path_;
+  bool title_update_applied_ = false;
 
   Emulator* emulator_;
   Memory* memory_;
@@ -441,8 +437,6 @@ class KernelState {
   bool has_notified_xmp_startup_ = false;
 
   object_ref<UserModule> executable_module_;
-  // Set for a hosted title, which has no executable module - see title_id().
-  uint32_t hosted_title_id_ = 0;
   std::vector<object_ref<KernelModule>> kernel_modules_;
   std::vector<object_ref<UserModule>> user_modules_;
   // XexLoadImage holds a module alive until the matching XexUnloadImage. Held

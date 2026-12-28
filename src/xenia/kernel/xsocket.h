@@ -285,6 +285,8 @@ class XSocket : public XObject {
   bool QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf,
                    size_t len);
 
+  bool GetRelayDestination(uint32_t handle, uint64_t* out_xuid) const;
+
  private:
   XSocket(KernelState* kernel_state, uint64_t native_handle);
   uint64_t native_handle_ = X_INVALID_SOCKET;

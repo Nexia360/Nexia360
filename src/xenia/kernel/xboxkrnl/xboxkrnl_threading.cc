@@ -14,6 +14,7 @@
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/system_ui_host.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xsemaphore.h"
 #include "xenia/kernel/xtimer.h"
@@ -475,6 +476,9 @@ void xeKeSetCurrentProcessType(uint32_t type, cpu::ppc::PPCContext* context) {
 }
 
 dword_result_t KeGetCurrentProcessType_entry(const ppc_context_t& context) {
+  if (xam::SystemUiHost::Get().OnHostThread()) {
+    return X_PROCTYPE_SYSTEM;
+  }
   return xeKeGetCurrentProcessType(context);
 }
 DECLARE_XBOXKRNL_EXPORT2(KeGetCurrentProcessType, kThreading, kImplemented,

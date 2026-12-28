@@ -122,14 +122,15 @@ class EmulatorWindow {
   // was installed (no packages found, or every path was a flash/asset archive).
   std::shared_ptr<std::vector<Emulator::ContentInstallEntry>>
   InstallContentPackages(const std::vector<std::filesystem::path>& paths,
-                         const std::string& title_update_name = "");
+                         const std::string& title_update_name = "",
+                         std::function<void()> on_finished = nullptr);
   // Shows the title-update selector for the given file, then launches it.
   void OpenTitleUpdateSelector(const std::filesystem::path& path,
                                uint32_t title_id);
 
   // What has been played, newest first, as RecentTitlesDialog draws it.
-  const std::vector<RecentTitleEntry>& recently_launched_titles() const {
-    return recently_launched_titles_;
+  const std::vector<RecentTitleEntry>& listed_titles() const {
+    return listed_titles_;
   }
   // X in Open Recent: off both recent lists and My Games until played again.
   void RemoveRecentTitle(uint32_t title_id, const std::filesystem::path& path);
@@ -177,8 +178,6 @@ class EmulatorWindow {
   // Nothing to run: play the console's boot animation, then go to the dash.
   // Called from the emulator thread at startup.
   void BootToDashboard();
-  // A hosted XNA title ended: tear it down and go back to the dashboard.
-  void OnXnaTitleExit();
 
   // True when this run should start a fresh instance as it goes away: the
   // user chose Exit, and the guest has left launch data behind. Called from
@@ -326,10 +325,12 @@ class EmulatorWindow {
    public:
     ContentInstallDialog(
         ui::ImGuiDrawer* imgui_drawer, EmulatorWindow& emulator_window,
-        std::shared_ptr<std::vector<Emulator::ContentInstallEntry>> entries)
+        std::shared_ptr<std::vector<Emulator::ContentInstallEntry>> entries,
+        std::function<void()> on_finished = nullptr)
         : ui::ImGuiDialog(imgui_drawer),
           emulator_window_(emulator_window),
-          installation_entries_(entries) {
+          installation_entries_(entries),
+          on_finished_(std::move(on_finished)) {
       window_id_ = GetWindowId();
     }
 
@@ -348,6 +349,7 @@ class EmulatorWindow {
     EmulatorWindow& emulator_window_;
     std::shared_ptr<std::vector<Emulator::ContentInstallEntry>>
         installation_entries_;
+    std::function<void()> on_finished_;
   };
 
   class DisplayConfigDialog final : public ui::ImGuiDialog {
@@ -437,12 +439,9 @@ class EmulatorWindow {
   // XNA titles are managed code and never load a guest module, so they get
   // their own shelf rather than sitting among the recently launched xex.
   void InstallXnaPackage();
-  void InstallXnaDependencies();
-  void InstallXnaDependencyPackage();
   void SetupXna();
-  void ShowXnaDependencies();
-  void FindXnaDependencies();
-  void ScanXnaDependencies();
+  void StartXnaSetup(std::function<void()> on_finished);
+  void AskForInitialSetup();
   void FillXnaTitlesMenu(xe::ui::MenuItem* xna_menu);
   std::filesystem::path GetXnaLibraryPath() const;
 
@@ -564,6 +563,7 @@ class EmulatorWindow {
   std::unique_ptr<NetplayStatusDialog> netplay_status_dialog_;
 
   std::vector<RecentTitleEntry> recently_launched_titles_;
+  std::vector<RecentTitleEntry> listed_titles_;
 
  public:
   // Media id recorded for a game the last time it was launched, or empty if it

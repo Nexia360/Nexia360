@@ -569,15 +569,6 @@ dword_result_t XamContentCreateInternal_entry(
 }
 DECLARE_XAM_EXPORT1(XamContentCreateInternal, kContent, kImplemented);
 
-dword_result_t XamContentOpenFile_entry(
-    dword_t user_index, lpstring_t root_name, lpstring_t path, dword_t flags,
-    lpdword_t disposition_ptr, lpdword_t license_mask_ptr,
-    pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  // TODO(gibbed): arguments assumed based on XamContentCreate.
-  return X_ERROR_FILE_NOT_FOUND;
-}
-DECLARE_XAM_EXPORT1(XamContentOpenFile, kContent, kStub);
-
 namespace {
 
 std::mutex opened_roots_mutex;
@@ -597,23 +588,40 @@ bool CloseOpenedRoot(const std::string& root_name) {
   return true;
 }
 
-X_RESULT OpenContentFile(const std::string& root_name,
-                         const std::string& path) {
-  auto* file_system = kernel_state()->file_system();
-  auto* entry =
-      dynamic_cast<vfs::HostPathEntry*>(file_system->ResolvePath(path));
-  if (!entry) {
-    return X_ERROR_FILE_NOT_FOUND;
+constexpr std::string_view kSystemPackagePrefix = "\\SystemPackage\\";
+
+constexpr std::string_view kSleepiesPackage = "FFFE07DF00000006";
+
+std::filesystem::path SystemPackageHostPath(const std::string_view package) {
+  if (package != kSleepiesPackage) {
+    return {};
   }
+  std::error_code ec;
+  const auto installed = kernel_state()->emulator()->content_root() /
+                         "0000000000000000" / "FFFE07DF" / "00008000" / package;
+  if (std::filesystem::exists(installed, ec)) {
+    return installed;
+  }
+  const auto beside_dashboard = xe::filesystem::GetDashboardFolder() / package;
+  if (std::filesystem::exists(beside_dashboard, ec)) {
+    return beside_dashboard;
+  }
+  return {};
+}
+
+X_RESULT OpenHostContent(const std::string& root_name,
+                         const std::filesystem::path& host_path) {
+  auto* file_system = kernel_state()->file_system();
+  std::error_code ec;
   CloseOpenedRoot(root_name);
 
-  if (!(entry->attributes() & vfs::kFileAttributeDirectory)) {
+  if (!std::filesystem::is_directory(host_path, ec)) {
     // A container is a package. The content manager owns it - its device reads
     // from the package's mapping - so XamContentClose and the title teardown
     // close it there.
     auto* content_manager = kernel_state()->content_manager();
     content_manager->CloseContent(root_name);
-    return content_manager->OpenAndMountPackage(entry->host_path(), root_name)
+    return content_manager->OpenAndMountPackage(host_path, root_name)
                ? X_ERROR_SUCCESS
                : X_ERROR_FILE_NOT_FOUND;
   }
@@ -621,8 +629,8 @@ X_RESULT OpenContentFile(const std::string& root_name,
   std::lock_guard<std::mutex> lock(opened_roots_mutex);
   const std::string device_path =
       fmt::format("\\Device\\ContentFile\\{}\\", ++opened_root_id);
-  std::unique_ptr<vfs::Device> device = std::make_unique<vfs::HostPathDevice>(
-      device_path, entry->host_path(), true);
+  std::unique_ptr<vfs::Device> device =
+      std::make_unique<vfs::HostPathDevice>(device_path, host_path, true);
   if (!device->Initialize()) {
     return X_ERROR_FILE_NOT_FOUND;
   }
@@ -632,7 +640,52 @@ X_RESULT OpenContentFile(const std::string& root_name,
   return X_ERROR_SUCCESS;
 }
 
+X_RESULT OpenContentFile(const std::string& root_name,
+                         const std::string& path) {
+  auto* entry = dynamic_cast<vfs::HostPathEntry*>(
+      kernel_state()->file_system()->ResolvePath(path));
+  if (!entry) {
+    return X_ERROR_FILE_NOT_FOUND;
+  }
+  return OpenHostContent(root_name, entry->host_path());
+}
+
 }  // namespace
+
+std::string FindSystemPackage(const std::string_view index_name) {
+  if (index_name != "SigninSleepiesIndex" ||
+      SystemPackageHostPath(kSleepiesPackage).empty()) {
+    return {};
+  }
+  return fmt::format("{}{}", kSystemPackagePrefix, kSleepiesPackage);
+}
+
+dword_result_t XamContentOpenFile_entry(
+    dword_t user_index, lpstring_t root_name, lpstring_t path, dword_t flags,
+    lpdword_t disposition_ptr, lpdword_t license_mask_ptr,
+    pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  const std::string root =
+      root_name ? std::string(root_name.value()) : std::string();
+  const std::string file = path ? std::string(path.value()) : std::string();
+  X_RESULT result = X_ERROR_FILE_NOT_FOUND;
+  if (!root.empty() && file.starts_with(kSystemPackagePrefix)) {
+    const auto host_path = SystemPackageHostPath(
+        std::string_view(file).substr(kSystemPackagePrefix.size()));
+    if (!host_path.empty()) {
+      result = OpenHostContent(root, host_path);
+    }
+    XELOGW("XamContentOpenFile: '{}' as {}: {:08X}", file, root, result);
+  }
+  if (result != X_ERROR_SUCCESS) {
+    return result;
+  }
+  if (overlapped_ptr) {
+    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr, result);
+    return X_ERROR_IO_PENDING;
+  }
+  return result;
+}
+DECLARE_XAM_EXPORT1(XamContentOpenFile, kContent, kSketchy);
 
 void CloseOpenedContentFiles() {
   std::vector<std::string> roots;

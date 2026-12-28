@@ -554,6 +554,13 @@ bool NexiaTransport::HasDatagram(uint16_t port_be) {
   return it != port_queues_.end() && !it->second.queue.empty();
 }
 
+bool NexiaTransport::HeardSince(uint64_t xuid,
+                                std::chrono::steady_clock::time_point since) {
+  std::lock_guard lock(recv_mutex_);
+  auto it = last_heard_.find(xuid);
+  return it != last_heard_.end() && it->second >= since;
+}
+
 bool NexiaTransport::PopDatagram(uint16_t port_be, Datagram* out) {
   std::lock_guard lock(recv_mutex_);
 
@@ -595,6 +602,8 @@ void NexiaTransport::DeliverFrame(const uint8_t* frame, size_t size) {
   datagram.payload_offset = kHeaderSize;
 
   std::lock_guard lock(recv_mutex_);
+
+  last_heard_[src_xuid] = std::chrono::steady_clock::now();
 
   // DPORT decides which socket this belongs to. Delivering to whoever reads
   // first would hand a title's game packets to its QoS socket.

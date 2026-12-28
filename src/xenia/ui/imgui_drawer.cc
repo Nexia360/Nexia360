@@ -780,6 +780,8 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
   PollXInput();
 
   ImGui::NewFrame();
+  popup_dismissed_this_frame_ =
+      ImGui::GetCurrentContext()->OpenPopupStack.Size < last_open_popup_count_;
 
   assert_true(!IsDrawingDialogs());
   dialog_loop_next_index_ = 0;

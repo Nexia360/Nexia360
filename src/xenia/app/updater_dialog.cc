@@ -153,6 +153,11 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
   if (ImGui::BeginPopupModal(
           "Updater", &updater_opened_,
           ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+    if (GamepadCloseRequested() && !ImGui::IsPopupOpen("Replace") &&
+        !ImGui::IsPopupOpen("Multiple Instances Detected")) {
+      updater_opened_ = false;
+    }
+
     ImGui::SetWindowFontScale(1.05f);
 
 #ifdef DEBUG
@@ -483,7 +488,8 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
         ImVec2 cancel_btn_size =
             ImVec2(btn_width, cancel_lbl_size.y + btn_height_padding);
 
-        if (ImGui::Button(cancel_lbl.c_str(), cancel_btn_size)) {
+        if (ImGui::Button(cancel_lbl.c_str(), cancel_btn_size) ||
+            GamepadCloseRequested()) {
           downloaded_file_path_.clear();
           ImGui::CloseCurrentPopup();
         }
@@ -553,7 +559,8 @@ void UpdaterDialog::OnDraw(ImGuiIO& io) {
           ImGui::SetCursorPosX((ImGui::GetWindowWidth() - ok_btn_size.x) *
                                0.5f);
 
-          if (ImGui::Button(ok_lbl.c_str(), ok_btn_size)) {
+          if (ImGui::Button(ok_lbl.c_str(), ok_btn_size) ||
+              GamepadCloseRequested()) {
             ImGui::CloseCurrentPopup();
             show_in_use_warning_dialog_ = false;
           }
@@ -701,6 +708,10 @@ void UpdaterCompletionDialog::OnDraw(ImGuiIO& io) {
     float btn_width = (ImGui::GetContentRegionAvail().x * 0.5f) -
                       (ImGui::GetStyle().ItemSpacing.x * 0.5f);
 
+    if (GamepadCloseRequested() && !ImGui::IsPopupOpen("Update Log")) {
+      updater_completion_opened_ = false;
+    }
+
     ImGui::SetWindowFontScale(1.05f);
 
     if (!updated_) {
@@ -820,6 +831,11 @@ void UpdaterCompletionDialog::OnDraw(ImGuiIO& io) {
 #else
           ImGui::SetClipboardText(buffer.str().c_str());
 #endif
+        }
+
+        if (GamepadCloseRequested()) {
+          show_update_log_ = false;
+          ImGui::CloseCurrentPopup();
         }
 
         ImGui::EndPopup();

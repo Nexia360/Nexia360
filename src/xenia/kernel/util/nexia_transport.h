@@ -11,6 +11,7 @@
 #define XENIA_KERNEL_UTIL_NEXIA_TRANSPORT_H_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -188,6 +189,8 @@ class NexiaTransport {
   // instead of the host socket, which never receives in relay mode.
   bool HasDatagram(uint16_t port_be);
 
+  bool HeardSince(uint64_t xuid, std::chrono::steady_clock::time_point since);
+
  private:
   void PumpMain();
   void KeepaliveMain();
@@ -314,6 +317,7 @@ class NexiaTransport {
   static constexpr size_t kUdpMaxQueueDepth = 128;
 
   std::map<uint16_t, PortQueue> port_queues_;
+  std::map<uint64_t, std::chrono::steady_clock::time_point> last_heard_;
   std::mutex recv_mutex_;
 
   // Frames waiting for the writer. Bounded, because an unbounded queue in front

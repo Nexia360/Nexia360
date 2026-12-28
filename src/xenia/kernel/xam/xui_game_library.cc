@@ -203,7 +203,8 @@ std::vector<GameLibraryItem> BuildGameLibrary(PlayedSort sort) {
   // lists this would offer to launch itself if anything ever did.
   items.erase(std::remove_if(items.begin(), items.end(),
                              [](const GameLibraryItem& item) {
-                               return item.title_id == kDashboardID ||
+                               return !IsListedGame(item.title_id,
+                                                    !item.name.empty()) ||
                                       item.path.empty();
                              }),
               items.end());

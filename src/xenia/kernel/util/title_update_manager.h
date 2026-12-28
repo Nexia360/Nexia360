@@ -90,6 +90,8 @@ class TitleUpdateManager {
 
   // Backfills the content hash of every library entry that predates hashing.
   void EnsureHashes(uint32_t title_id);
+  void EnsureVersions(uint32_t title_id);
+  uint32_t GetBaseVersion(uint32_t title_id) const;
 
   // XXH128 over a title update folder's contents. Deterministic across
   // machines: files are visited in sorted relative-path order and both the
@@ -150,7 +152,9 @@ class TitleUpdateManager {
                            const std::vector<TitleUpdateEntry>& entries) const;
 
   static bool ReadXexpVersion(const std::filesystem::path& xexp,
-                              std::string& out_version, uint32_t& out_value);
+                              std::string& out_version, uint32_t& out_value,
+                              uint32_t* out_base = nullptr);
+  static std::filesystem::path FindXexp(const std::filesystem::path& update);
   static std::string SanitizeId(const std::string& name);
 
   std::filesystem::path content_root_;

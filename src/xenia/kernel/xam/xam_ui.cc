@@ -29,8 +29,10 @@
 #include "xenia/kernel/util/played_db.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/util/title_update_manager.h"
+#include "xenia/kernel/xam/system_ui_host.h"
 #include "xenia/kernel/xam/xam_content_device.h"
 #include "xenia/kernel/xam/xam_private.h"
+#include "xenia/kernel/xam/xui_assets.h"
 #include "xenia/kernel/xam/xui_game_library.h"
 #include "xenia/ui/file_picker.h"
 #include "xenia/ui/imgui_dialog.h"
@@ -51,6 +53,11 @@
 
 DEFINE_bool(storage_selection_dialog, false,
             "Show storage device selection dialog when the game requests it.",
+            "UI");
+
+DEFINE_bool(create_profile_xex, false,
+            "Run the console's own createprofile.xex when the dashboard asks "
+            "for a new profile. Experimental.",
             "UI");
 
 DECLARE_int32(license_mask);
@@ -298,9 +305,8 @@ void MessageBoxDialog::OnDraw(ImGuiIO& io) {
   // Get input from focus manager (returns no input during 500ms cooldown)
   const auto& input = focus_manager->XamInputFocus("MessageBox");
 
-  // Handle Back button to select first button
   if (input.ShouldClose()) {
-    chosen_button_ = 0;
+    chosen_button_ = cancel_button_;
     ImGui::CloseCurrentPopup();
     pending_close_ = true;
     return;
@@ -2461,7 +2467,14 @@ X_RESULT xeXamShowSigninUI(uint32_t user_index, uint32_t users_needed,
   // the user again is just an extra dismissal on every boot. Opening the
   // emulator's profile modal is an explicit request to change accounts, so
   // the picker is still shown while that is up.
-  if (!kernel_state()->xam_state()->profile_dialog_open()) {
+  const bool allows_sign_out =
+      (flags & static_cast<uint32_t>(SigninUiFlags::AllowSignout)) != 0;
+  const bool completes_sign_in =
+      (flags & static_cast<uint32_t>(SigninUiFlags::CompleteSignIn)) != 0;
+  const bool chosen_on_dashboard =
+      kernel_state()->title_id() == kDashboardID && !completes_sign_in;
+  if (!allows_sign_out && !chosen_on_dashboard &&
+      !kernel_state()->xam_state()->profile_dialog_open()) {
     std::map<uint8_t, uint64_t> signed_in;
 
     for (uint32_t i = 0; i < XUserMaxUserCount; i++) {
@@ -2484,6 +2497,16 @@ X_RESULT xeXamShowSigninUI(uint32_t user_index, uint32_t users_needed,
       }
       kernel_state()->BroadcastNotification(kXNotificationSystemSignInChanged,
                                             slots_mask);
+      if (kernel_state()->title_id() == kDashboardID &&
+          !kernel_state()->xam_state()->IsUIActive()) {
+        kernel_state()->xam_state()->is_xam_dialog_present_.store(true);
+        kernel_state()->BroadcastNotification(kXNotificationSystemUI, true);
+        std::thread([]() {
+          xe::threading::Sleep(kUIDelayMillis * 2);
+          kernel_state()->xam_state()->is_xam_dialog_present_.store(false);
+          kernel_state()->BroadcastNotification(kXNotificationSystemUI, false);
+        }).detach();
+      }
       return X_ERROR_SUCCESS;
     }
   }
@@ -2505,11 +2528,10 @@ X_RESULT xeXamShowSigninUI(uint32_t user_index, uint32_t users_needed,
       close);
 }
 
+static X_RESULT ShowBuiltInCreateProfile();
+
 X_RESULT xeXamShowCreateProfileUIEx(uint32_t user_index, dword_t flag,
                                     char* unkn2_ptr) {
-  Emulator* emulator = kernel_state()->emulator();
-  xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
-
   if (cvars::headless) {
     return X_ERROR_SUCCESS;
   }
@@ -2517,6 +2539,19 @@ X_RESULT xeXamShowCreateProfileUIEx(uint32_t user_index, dword_t flag,
   if (kernel_state()->xam_state()->IsUIActive()) {
     return X_ERROR_ACCESS_DENIED;
   }
+
+  if (cvars::create_profile_xex &&
+      SystemUiHost::Get().RequestCreateProfile(
+          user_index, flag, unkn2_ptr ? std::string(unkn2_ptr) : std::string(),
+          []() { ShowBuiltInCreateProfile(); })) {
+    return X_ERROR_SUCCESS;
+  }
+  return ShowBuiltInCreateProfile();
+}
+
+static X_RESULT ShowBuiltInCreateProfile() {
+  Emulator* emulator = kernel_state()->emulator();
+  xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
 
   kernel_state()->xam_state()->is_xam_dialog_present_.store(true);
 
@@ -2864,10 +2899,93 @@ std::string UpdateKey(std::string label) {
   }
   return key;
 }
+
+uint32_t ParseTitleVersion(const std::string& text) {
+  uint32_t parts[4] = {};
+  size_t part = 0;
+  bool digits = false;
+  for (const char c : text) {
+    if (c >= '0' && c <= '9') {
+      parts[part] = parts[part] * 10 + uint32_t(c - '0');
+      digits = true;
+      if (parts[part] > 0xFFFF) {
+        return 0;
+      }
+    } else if (c == '.' && digits && part < 3) {
+      ++part;
+      digits = false;
+    } else {
+      return 0;
+    }
+  }
+  if (part != 3 || !digits || parts[0] > 15 || parts[1] > 15 ||
+      parts[3] > 255) {
+    return 0;
+  }
+  return parts[0] << 28 | parts[1] << 24 | parts[2] << 8 | parts[3];
+}
+
+std::string FriendSessionVersion(uint64_t friend_xuid, uint32_t title_id) {
+  auto* live = kernel_state()->GetXboxLiveAPI();
+  if (!friend_xuid || !live) {
+    return {};
+  }
+  const auto presence = live->GetFriendsPresence({friend_xuid});
+  if (!presence) {
+    return {};
+  }
+  for (const auto& player : presence->PlayersPresence()) {
+    const uint64_t session_id = player.SessionID();
+    if (player.XUID() == friend_xuid && player.TitleIDValue() == title_id &&
+        session_id) {
+      return live->XSessionGet(session_id, title_id).Version();
+    }
+  }
+  return {};
+}
+
+void MatchRunningVersion(uint32_t title_id, uint32_t wanted,
+                         const std::string& version, HubJoinTarget* target) {
+  auto* updates = kernel_state()->emulator()->title_update_manager();
+  uint32_t base = 0;
+  const std::filesystem::path game = xe::to_path(target->path);
+  if (xe::utf8::lower_ascii(xe::path_to_utf8(game.extension())) == ".xex") {
+    base = xui::XexFileVersion(game);
+  }
+  if (!base && updates) {
+    base = updates->GetBaseVersion(title_id);
+  }
+
+  uint32_t closest = UINT32_MAX;
+  const auto consider = [&](uint32_t value, const std::string& id) {
+    if (!value || value >> 8 != wanted >> 8) {
+      return;
+    }
+    const uint32_t distance = value > wanted ? value - wanted : wanted - value;
+    if (distance < closest) {
+      closest = distance;
+      target->update_id = id;
+      target->ok = true;
+    }
+  };
+  consider(base, util::kNoTitleUpdateId);
+  if (updates) {
+    updates->EnsureVersions(title_id);
+    for (const auto& entry : updates->List(title_id)) {
+      if (updates->IsInstalled(title_id, entry.id)) {
+        consider(entry.version_value, entry.id);
+      }
+    }
+  }
+  if (!target->ok) {
+    target->reason = "They are playing version " + version +
+                     " of this game, and you don't have that title update.";
+  }
+}
 }  // namespace
 
 HubJoinTarget FindHubJoinTarget(uint32_t title_id, const std::string& update,
-                                const std::string& hash) {
+                                const std::string& hash, uint64_t friend_xuid) {
   HubJoinTarget target;
   auto* emulator = kernel_state()->emulator();
   if (!title_id || title_id == kDashboardID || !emulator) {
@@ -2887,6 +3005,17 @@ HubJoinTarget FindHubJoinTarget(uint32_t title_id, const std::string& update,
   }
   if (target.path.empty()) {
     target.reason = "You don't have this game.";
+    return target;
+  }
+
+  std::string running = FriendSessionVersion(friend_xuid, title_id);
+  if (running.empty() && hash.empty()) {
+    running = update;
+  }
+  if (const uint32_t version = ParseTitleVersion(running)) {
+    MatchRunningVersion(title_id, version, running, &target);
+    XELOGE("HubJoin: {:016X} runs {:08X} version {}, using {}", friend_xuid,
+           title_id, running, target.ok ? target.update_id : target.reason);
     return target;
   }
 
@@ -2929,7 +3058,22 @@ HubJoinTarget FindHubJoinTarget(uint32_t title_id, const std::string& update,
 
 bool StartHubJoin(uint64_t inviter_xuid, uint32_t title_id,
                   const std::string& update, const std::string& hash) {
-  const HubJoinTarget target = FindHubJoinTarget(title_id, update, hash);
+  const HubJoinTarget target =
+      FindHubJoinTarget(title_id, update, hash, inviter_xuid);
+  if (!target.ok) {
+    auto* emulator = kernel_state()->emulator();
+    emulator->display_window()->app_context().CallInUIThread(
+        [emulator, reason = target.reason]() {
+          new xe::ui::HostNotificationWindow(emulator->imgui_drawer(),
+                                             "Join Failed!", reason, 0);
+        });
+    return false;
+  }
+  return StartHubJoin(inviter_xuid, title_id, target);
+}
+
+bool StartHubJoin(uint64_t inviter_xuid, uint32_t title_id,
+                  const HubJoinTarget& target) {
   if (!target.ok || !inviter_xuid) {
     return false;
   }
@@ -2981,7 +3125,9 @@ uint64_t ActiveUpdateTag(uint32_t title_id) {
     return 0;
   }
   const std::string active = updates->GetActive(title_id);
-  if (active.empty() || active == util::kNoTitleUpdateId) {
+  if (active.empty() || active == util::kNoTitleUpdateId ||
+      (title_id == kernel_state()->title_id() &&
+       !kernel_state()->title_update_applied())) {
     return kNoUpdateTag;
   }
   updates->EnsureHashes(title_id);
@@ -3019,11 +3165,12 @@ std::string JoinWithUpdateTag(uint64_t inviter_xuid, uint32_t title_id,
     }
   }
 
-  const HubJoinTarget target = FindHubJoinTarget(title_id, update, hash);
+  const HubJoinTarget target =
+      FindHubJoinTarget(title_id, update, hash, inviter_xuid);
   if (!target.ok) {
     return target.reason;
   }
-  return StartHubJoin(inviter_xuid, title_id, update, hash)
+  return StartHubJoin(inviter_xuid, title_id, target)
              ? std::string()
              : std::string("The game could not be started.");
 }

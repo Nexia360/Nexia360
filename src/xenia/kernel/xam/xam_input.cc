@@ -13,6 +13,7 @@
 #include "xenia/hid/input_system.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/system_ui_host.h"
 #include "xenia/kernel/xam/xam_avatar.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/xbox.h"
@@ -188,6 +189,8 @@ dword_result_t XamInputGetKeystrokeEx_entry(
     pointer_t<X_INPUT_KEYSTROKE> keystroke) {
   // user index = index or XUSER_INDEX_ANY
   // flags = XINPUT_FLAG_GAMEPAD (| _ANYUSER | _ANYDEVICE)
+
+  SystemUiHost::Get().Pump();
 
   if (!keystroke) {
     return X_ERROR_BAD_ARGUMENTS;

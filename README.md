@@ -37,9 +37,9 @@ Beyond upstream Xenia Canary, Nexia360 adds:
   a UI (`Ctrl+Shift+M`) and stored in `mousehook.json`. Toggle in-game with `Ctrl+M`.
 * **Title Update manager** — install multiple title updates per game into a library
   and pick which one to apply, without re-installing content.
-* **XNA / XBLIG titles run** — Xbox Live Indie Games are recompiled onto a managed
-  host rather than interpreted, so they render, play sound and take input. The XNA
-  runtime they need is installed for you from **File → XNA Titles → Setup XNA…**.
+* **XNA / XBLIG titles run** — Xbox Live Indie Games run through the console's own
+  XNA launcher and runtime, with nothing to install on the PC. What they need is
+  downloaded for you from **File → XNA Titles → Setup XNA…**.
 * **Seamless title transitions** — a title that launches another one switches in
   place, without restarting the emulator: game to dashboard, dashboard to the
   Avatar Editor, a demo to the full game. The previous title is torn down and the

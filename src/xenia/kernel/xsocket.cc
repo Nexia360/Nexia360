@@ -247,6 +247,18 @@ uint64_t XSocket::ResolveTransportDestination(uint32_t handle) const {
   return XLiveAPI::session_host_xuid;
 }
 
+bool XSocket::GetRelayDestination(uint32_t handle, uint64_t* out_xuid) const {
+  if (!IsTransportEligible()) {
+    return false;
+  }
+  const uint64_t xuid = ResolveTransportDestination(handle);
+  if (XLiveAPI::IsTitleServerXuid(xuid)) {
+    return false;
+  }
+  *out_xuid = xuid;
+  return true;
+}
+
 bool XSocket::IsTransportEligible() const {
   if (!cvars::nexiahub_transport) {
     return false;

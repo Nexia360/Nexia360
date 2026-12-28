@@ -285,9 +285,7 @@ class Emulator {
   // Runs an XNA title the way the console did, by booting the dashboard's
   // own Xna_TitleLauncher.xex as a guest title with the game mounted
   // beside it, so the Compact Framework inside that launcher executes the
-  // game's IL. Only chosen when cvars::xna_direct is on; off runs that IL
-  // on the host CLR instead. Fails rather than falling back, so a run
-  // shows how far the launcher got.
+  // game's IL.
   X_STATUS LaunchXnaGuestTitle(const std::filesystem::path& path);
 
   enum class InstallState : uint8_t {
@@ -421,9 +419,6 @@ class Emulator {
   // The dashboard Profile app asked for the gamer picture browser.
   xe::Delegate<> on_gamerpic_browser;
   xe::Delegate<> on_title_switch;
-  // A hosted XNA title's Main returned. Raised from a managed thread; the
-  // handler marshals to the UI thread to tear down and boot the dashboard.
-  xe::Delegate<> on_xna_title_exit;
 
  private:
   enum : uint64_t { EmulatorFlagDisclaimerAcknowledged = 1ULL << 0 };

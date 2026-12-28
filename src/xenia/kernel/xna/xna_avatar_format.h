@@ -77,6 +77,8 @@ enum LayerKind : uint32_t {
   kLayerMask,
   kLayerDecal,
   kLayerFeature,
+  kLayerReflection,
+  kLayerTone,
 };
 
 enum Feature : uint32_t {
@@ -198,6 +200,7 @@ struct Vertex {
   float normal[3];
   float weights[4];
   uint8_t bones[4];
+  float color[4];
   float uv[kLayerCount][2];
 };
 
@@ -308,6 +311,18 @@ bool EncodeTextureSlice(const uint8_t* rgba, uint32_t format, uint32_t width,
 // goes with it. Zero when the format is not one of the four above.
 uint32_t TextureSliceBytes(uint32_t format, uint32_t width, uint32_t height,
                            uint32_t* out_pitch);
+
+constexpr uint32_t kFormatTiled = 0x100;
+
+struct MipChain {
+  uint32_t levels = 1;
+  uint32_t bytes = 0;
+};
+
+MipChain MeasureMipChain(uint32_t format, uint32_t width, uint32_t height);
+bool WriteMipChain(const uint8_t* base, size_t base_size, uint32_t format,
+                   uint32_t width, uint32_t height, uint8_t* out,
+                   size_t out_size);
 
 struct Skeleton {
   uint32_t count = 0;
@@ -488,6 +503,11 @@ struct Material {
   float tint[kLayerCount][4] = {};
   float base[4] = {};
   float custom[3][4] = {};
+  float rim[4] = {};
+  float transparency = 0.0f;
+  float reflectivity = 0.0f;
+  bool transparent = false;
+  bool head = false;
   const Texture* textures[kLayerCount] = {};
   uint64_t texture_ids[kLayerCount] = {};
 };
@@ -498,22 +518,27 @@ Material BuildMaterial(const Scene& scene, const Part& part, const Batch& batch,
 struct GpuVertex {
   float position[3];
   float normal[3];
+  float color[4];
   float uv[kLayerCount][2];
 };
-static_assert(sizeof(GpuVertex) == 72, "avatar vertex layout");
+static_assert(sizeof(GpuVertex) == 88, "avatar vertex layout");
+
+constexpr uint32_t kLightCount = 3;
 
 struct GpuConstants {
   float world_view_projection[16];
-  float world[16];
-  float light_direction[4];
-  float light_color[4];
+  float world_view[16];
+  float light_direction[kLightCount][4];
+  float light_color[kLightCount][4];
   float ambient[4];
+  float rim[4];
+  float surface[4];
   float base[4];
   float custom[3][4];
   float tint[kLayerCount][4];
   uint32_t layer[kLayerCount][4];
 };
-static_assert(sizeof(GpuConstants) == 432, "avatar constant layout");
+static_assert(sizeof(GpuConstants) == 528, "avatar constant layout");
 
 struct Lighting {
   float direction[3];
@@ -521,7 +546,14 @@ struct Lighting {
   float ambient[3];
 };
 
+struct ViewLights {
+  float direction[kLightCount][4] = {};
+  float color[kLightCount][4] = {};
+};
+
 Lighting DefaultLighting();
+ViewLights BuildViewLights(const float* light_color,
+                           const float* light_direction, const Matrix& view);
 
 void UnpackNormal(uint32_t packed, float out[3]);
 

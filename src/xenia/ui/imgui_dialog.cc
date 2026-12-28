@@ -47,6 +47,10 @@ bool ImGuiDialog::IsTopmostDialog() const {
   return imgui_drawer()->GetTopDialog() == this;
 }
 
+bool ImGuiDialog::GamepadCloseRequested() const {
+  return IsTopmostDialog() && imgui_drawer()->WasGamepadCloseReleased();
+}
+
 void ImGuiDialog::Draw() {
   // Draw UI. Every dialog wears the guide's skin, so whatever the guide opens
   // looks like a piece of it.
@@ -82,7 +86,7 @@ class MessageBoxDialog final : public ImGuiDialog {
       ImGui::InputTextMultiline(
           "##body", text, body_.size() + 1, ImVec2(600, 0),
           ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_ReadOnly);
-      if (ImGui::Button("OK")) {
+      if (ImGui::Button("OK") || GamepadCloseRequested()) {
         ImGui::CloseCurrentPopup();
         Close();
       }

@@ -291,6 +291,7 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
 
   // ImGui popup stack depth last frame, to notice nested modals opening.
   int last_open_popup_count_ = 0;
+  bool popup_dismissed_this_frame_ = false;
 
   // Previous d-pad/stick state, so only the rising edge reaches ImGui and
   // navigation never repeats while a direction is held.
@@ -361,6 +362,10 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   bool WasGamepadBJustReleased() const { return gamepad_b_just_released_; }
   bool WasGamepadBackJustReleased() const {
     return gamepad_back_just_released_;
+  }
+  bool WasGamepadCloseReleased() const {
+    return (gamepad_b_just_released_ || gamepad_back_just_released_) &&
+           !popup_dismissed_this_frame_;
   }
 
   // Helper: Check if a button should be "clicked" via gamepad

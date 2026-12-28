@@ -61,6 +61,7 @@ class MessageBoxDialog : public XamDialog {
   }
 
   uint32_t chosen_button() const { return chosen_button_; }
+  void set_cancel_button(uint32_t button) { cancel_button_ = button; }
 
   void OnDraw(ImGuiIO& io) override;
   virtual ~MessageBoxDialog() {}
@@ -73,6 +74,7 @@ class MessageBoxDialog : public XamDialog {
   std::vector<std::string> buttons_;
   uint32_t default_button_ = 0;
   uint32_t chosen_button_ = 0;
+  uint32_t cancel_button_ = 0;
 };
 
 class KeyboardInputDialog : public XamDialog {

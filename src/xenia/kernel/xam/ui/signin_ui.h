@@ -23,7 +23,7 @@ class SigninUI final : public XamDialog {
   SigninUI(xe::ui::ImGuiDrawer* imgui_drawer, ProfileManager* profile_manager,
            uint32_t last_used_slot, uint32_t users_needed, uint32_t flags);
 
-  ~SigninUI() = default;
+  ~SigninUI();
 
  private:
   void OnDraw(ImGuiIO& io) override;
@@ -36,6 +36,7 @@ class SigninUI final : public XamDialog {
   ProfileManager* profile_manager_ = nullptr;
 
   bool has_opened_ = false;
+  bool can_sign_out_ = false;
   std::string title_;
   uint32_t users_needed_ = 1;
   uint32_t flags_ = 0;
@@ -46,10 +47,6 @@ class SigninUI final : public XamDialog {
   uint64_t chosen_xuids_[XUserMaxUserCount] = {};
 
   bool creating_profile_ = false;
-  bool live_enabled_profile_ = true;
-  char gamertag_[16] = "";
-
-  CreateProfileUIArgs create_profile_args_;
 };
 
 }  // namespace ui

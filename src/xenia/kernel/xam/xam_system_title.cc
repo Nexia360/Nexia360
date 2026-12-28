@@ -426,11 +426,11 @@ dword_result_t XamPackageManagerGetFilePathW_entry(dword_t a, lpvoid_t name,
 }
 DECLARE_XAM_EXPORT1(XamPackageManagerGetFilePathW, kFileSystem, kStub);
 
-dword_result_t XamUserProfileSync_entry(dword_t user_index, dword_t flags,
+dword_result_t XamUserProfileSync_entry(dword_t user_mask,
                                         pointer_t<XAM_OVERLAPPED> overlapped) {
-  return CompleteStub(X_ERROR_FUNCTION_FAILED, overlapped);
+  return CompleteStub(X_ERROR_SUCCESS, overlapped);
 }
-DECLARE_XAM_EXPORT1(XamUserProfileSync, kUserProfiles, kStub);
+DECLARE_XAM_EXPORT1(XamUserProfileSync, kUserProfiles, kImplemented);
 
 dword_result_t XamUserGetDeviceId_entry(dword_t user_index,
                                         lpdword_t out_device) {

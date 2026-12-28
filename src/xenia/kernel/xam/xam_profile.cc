@@ -48,8 +48,12 @@ dword_result_t XamProfileOpen_entry(
   /* Notes:
       - If xuid is not local then returns X_ERROR_INVALID_PARAMETER
   */
-  if (!kernel_state()->xam_state()->profile_manager()->MountProfile(
-          xuid, mount_path.value())) {
+  auto* profile_manager = kernel_state()->xam_state()->profile_manager();
+  if (kernel_state()->content_manager()->FindPackage(
+          std::string_view(mount_path.value()))) {
+    profile_manager->DismountProfile(std::string_view(mount_path.value()));
+  }
+  if (!profile_manager->MountProfile(xuid, mount_path.value())) {
     return X_ERROR_INVALID_PARAMETER;
   }
   if (content_data_ptr) {
@@ -147,6 +151,11 @@ dword_result_t XamProfileHasWindowsLiveCredentials_entry(dword_t user_index) {
 }
 DECLARE_XAM_EXPORT1(XamProfileHasWindowsLiveCredentials, kUserProfiles,
                     kImplemented);
+
+dword_result_t XamProfileLoadWindowsLiveCredentials_entry() {
+  return X_E_NOTFOUND;
+}
+DECLARE_XAM_EXPORT1(XamProfileLoadWindowsLiveCredentials, kUserProfiles, kStub);
 
 // Signature read off dash.xex 17559 at 0x922F8100:
 //   addi r5, r1, 480    ; account out

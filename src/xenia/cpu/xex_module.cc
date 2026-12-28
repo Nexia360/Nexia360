@@ -27,6 +27,7 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/xam/system_ui_host.h"
 #include "xenia/kernel/xmodule.h"
 
 #include "third_party/crypto/TinySHA1.hpp"
@@ -1431,6 +1432,12 @@ bool XexModule::SetupLibraryImports(const std::string_view name,
       }
     } else if (user_module) {
       user_export_addr = user_module->GetProcAddressByOrdinal(ordinal);
+    }
+
+    if (const uint32_t shared = kernel::xam::SystemUiHost::Get().ResolveImport(
+            base_name, ordinal)) {
+      kernel_export = nullptr;
+      user_export_addr = shared;
     }
 
     // Import not resolved?

@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <ranges>
@@ -232,6 +233,38 @@ dword_result_t XamUserGetGamerTag_entry(dword_t user_index, dword_t buffer,
 DECLARE_XAM_EXPORT1(XamUserGetGamerTag, kUserProfiles, kImplemented);
 
 // https://github.com/oukiar/freestyledash/blob/master/Freestyle/Tools/Generic/xboxtools.cpp
+static std::optional<std::vector<UserSetting>> ReadSignedOutSettings(
+    uint64_t xuid, const std::vector<UserSettingId>& setting_ids) {
+  uint64_t offline_xuid = 0;
+  auto gpd =
+      kernel_state()->xam_state()->profile_manager()->ReadSignedOutProfile(
+          xuid, &offline_xuid);
+  if (!gpd) {
+    return std::nullopt;
+  }
+  std::vector<UserSetting> settings;
+  for (const UserSettingId id : setting_ids) {
+    const uint32_t value = static_cast<uint32_t>(id);
+    if (UserSetting::is_title_specific(value)) {
+      continue;
+    }
+    const auto* stored = gpd->GetSetting(value);
+    const auto data =
+        stored ? gpd->GetSettingData(value) : std::span<const uint8_t>();
+    if (id == UserSettingId::XPROFILE_GAMERCARD_AVATAR_INFO_1 &&
+        !xna::avatar::HasManifestLayout(data.data(), data.size())) {
+      const auto manifest = xna::XnaAvatarManifestForXuid(offline_xuid);
+      settings.push_back(UserSetting(
+          id, std::vector<uint8_t>(manifest.begin(), manifest.end())));
+    } else if (stored) {
+      settings.push_back(UserSetting(stored, data));
+    } else if (const auto fallback = UserSetting::GetDefaultSetting(value)) {
+      settings.push_back(*fallback);
+    }
+  }
+  return settings;
+}
+
 uint32_t XamUserReadProfileSettingsEx(
     uint32_t title_id, uint32_t user_index, uint32_t xuid_count,
     be<uint64_t>* xuids, uint32_t setting_count, be<uint32_t>* setting_ids,
@@ -314,9 +347,25 @@ uint32_t XamUserReadProfileSettingsEx(
       return X_ERROR_FUNCTION_FAILED;
     }
 
+    std::map<uint64_t, std::vector<UserSetting>> signed_out_settings;
+    for (const uint64_t xuid : profile_xuids) {
+      if (!xuid || kernel_state()->xam_state()->IsUserSignedIn(xuid)) {
+        continue;
+      }
+      std::vector<UserSettingId> ids;
+      for (const uint32_t id : settings_ids) {
+        if (UserSetting::is_setting_valid(id)) {
+          ids.push_back(static_cast<UserSettingId>(id));
+        }
+      }
+      if (auto settings = ReadSignedOutSettings(xuid, ids)) {
+        signed_out_settings[xuid] = std::move(*settings);
+      }
+    }
+
     if (xuids) {
       for (const auto xuid : profile_xuids) {
-        if (IsOnlineXUID(xuid) &&
+        if (IsOnlineXUID(xuid) && !signed_out_settings.contains(xuid) &&
             !kernel_state()->xam_state()->user_tracker()->LoggedInToLive()) {
           extended_error = X_ONLINE_E_USER_NOT_LOGGED_ON;
           return X_ERROR_FUNCTION_FAILED;
@@ -381,8 +430,10 @@ uint32_t XamUserReadProfileSettingsEx(
       user_settingids_map remote_user_setting_ids = {};
 
       for (const uint64_t xuid : profile_xuids) {
-        if (!kernel_state()->xam_state()->IsUserSignedIn(xuid) &&
-            IsOnlineXUID(xuid)) {
+        if (signed_out_settings.contains(xuid)) {
+          local_user_settings[xuid][kDashboardID] = signed_out_settings[xuid];
+        } else if (!kernel_state()->xam_state()->IsUserSignedIn(xuid) &&
+                   IsOnlineXUID(xuid)) {
           for (const xam::UserSettingId settings_id :
                valid_requested_settings_ids) {
             uint32_t setting_title_id = titleId;
@@ -1198,6 +1249,7 @@ dword_result_t XamUserCreateTitlesPlayedEnumerator_entry(
     std::unordered_map<std::string, size_t> unique_names;
     for (auto& title : user_titles) {
       if (hidden.contains(title.id) ||
+          !IsListedGame(title.id, !title.title_name.empty()) ||
           std::ranges::find(unique_titles, title.id, &TitleInfo::id) !=
               unique_titles.end()) {
         continue;
@@ -2322,94 +2374,206 @@ dword_result_t XamUserGetUserTenure_entry(
 }
 DECLARE_XAM_EXPORT1(XamUserGetUserTenure, kUserProfiles, kImplemented);
 
-// https://github.com/TeaModz/XeLiveStealth-Full-Source/blob/d4a7439ac6241c4a13e883a6f156623d1c08f6eb/XeLive/Utils.cpp#L416
-dword_result_t XamUserLogon_entry(lpqword_t xuids_ptr, dword_t flags,
-                                  pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  const auto host_xuids_ptr =
-      kernel_memory()->TranslateVirtual<xe::be<uint64_t>*>(xuids_ptr);
+using LogonXuids = std::array<uint64_t, XUserMaxUserCount>;
 
-  const auto xuids = std::vector<xe::be<uint64_t>>(
-      host_xuids_ptr, host_xuids_ptr + XUserMaxUserCount);
+static void ApplyUserLogon(const LogonXuids& xuids, uint32_t flags) {
+  constexpr uint32_t kAdd = static_cast<uint32_t>(UserLogonFlags::AddUser);
+  constexpr uint32_t kRemove =
+      static_cast<uint32_t>(UserLogonFlags::RemoveUser);
+  constexpr uint32_t kMachineOnly =
+      static_cast<uint32_t>(UserLogonFlags::AllowMachineAccountOnly);
 
-  if (!xuids_ptr) {
-    return X_ERROR_INVALID_PARAMETER;
+  auto* profile_manager = kernel_state()->xam_state()->profile_manager();
+  bool changed = false;
+
+  const auto holds = [&](uint8_t slot, uint64_t xuid) {
+    const auto* profile = profile_manager->GetProfile(slot);
+    return profile &&
+           (profile->xuid() == xuid || profile->GetLogonXUID() == xuid);
+  };
+  bool signed_in = false;
+  const auto sign_out = [&](uint8_t slot) {
+    if (profile_manager->GetProfile(slot)) {
+      profile_manager->Logout(slot, false);
+      changed = true;
+    }
+  };
+  const auto sign_in = [&](uint8_t slot, uint64_t xuid) {
+    if (holds(slot, xuid)) {
+      return;
+    }
+    if (!profile_manager->GetAccount(xuid)) {
+      XELOGE("XamUserLogon: no profile {:016X} on this console", xuid);
+      return;
+    }
+    sign_out(slot);
+    profile_manager->Login(xuid, slot, false);
+    if (holds(slot, xuid)) {
+      changed = true;
+      signed_in = true;
+    } else {
+      XELOGE("XamUserLogon: could not sign {:016X} in to slot {}", xuid, slot);
+    }
+  };
+
+  if (flags & kRemove) {
+    for (const uint64_t xuid : xuids) {
+      if (!xuid) {
+        continue;
+      }
+      const uint8_t slot =
+          kernel_state()->xam_state()->GetUserIndexAssignedToProfileFromXUID(
+              xuid);
+      if (slot < XUserMaxUserCount) {
+        sign_out(slot);
+      }
+    }
+  } else {
+    const bool names_nobody =
+        std::ranges::all_of(xuids, [](uint64_t xuid) { return !xuid; });
+    const bool replaces_all =
+        !(flags & kAdd) && !(names_nobody && (flags & kMachineOnly));
+    if (replaces_all) {
+      for (uint8_t slot = 0; slot < XUserMaxUserCount; ++slot) {
+        if (!xuids[slot] || !holds(slot, xuids[slot])) {
+          sign_out(slot);
+        }
+      }
+    }
+    for (uint8_t slot = 0; slot < XUserMaxUserCount; ++slot) {
+      if (xuids[slot]) {
+        sign_in(slot, xuids[slot]);
+      }
+    }
+  }
+
+  if (changed) {
+    kernel_state()->BroadcastNotification(
+        kXNotificationSystemSignInChanged,
+        profile_manager->GetUsedUserSlots().to_ulong());
+  }
+  if (signed_in) {
+    profile_manager->ConnectSignedInUser();
+  }
+}
+
+static X_RESULT StartUserLogon(const LogonXuids& xuids, uint32_t flags,
+                               uint32_t overlapped_ptr) {
+  if (flags & static_cast<uint32_t>(UserLogonFlags::InvalidFlag)) {
+    return X_E_INVALIDARG;
   }
 
   auto run = [xuids, flags](uint32_t& extended_error,
                             uint32_t& length) -> X_RESULT {
-    auto const profile_manager = kernel_state()->xam_state()->profile_manager();
-
-    X_STATUS result = X_ERROR_SUCCESS;
-
-    if (flags & static_cast<uint32_t>(UserLogonFlags::AddUser)) {
-      for (auto& xuid : xuids) {
-        if (xuid) {
-          profile_manager->Login(xuid, XUserIndexAny, true);
-        }
-      }
-    }
-
-    if (flags & static_cast<uint32_t>(UserLogonFlags::RemoveUser)) {
-      for (auto& xuid : xuids) {
-        const uint8_t assigned_index =
-            profile_manager->GetUserIndexAssignedToProfile(xuid);
-
-        if (xuid) {
-          if (kernel_state()->xam_state()->IsUserSignedIn(xuid)) {
-            profile_manager->Logout(assigned_index, true);
-          }
-        }
-      }
-    }
-
-    // Log everyone out
-    if (flags & static_cast<uint32_t>(UserLogonFlags::ForceLiveLogOff)) {
-      for (uint32_t user_index = 0; user_index < XUserMaxUserCount;
-           user_index++) {
-        if (kernel_state()->xam_state()->IsUserSignedIn(user_index)) {
-          profile_manager->Logout(user_index, true);
-        }
-      }
-    }
-
-    extended_error = X_HRESULT_FROM_WIN32(result);
+    ApplyUserLogon(xuids, flags);
+    extended_error = X_ERROR_SUCCESS;
     length = 0;
-
-    return result;
+    return X_ERROR_SUCCESS;
   };
 
   if (!overlapped_ptr) {
-    uint32_t extended_error, length = 0;
+    uint32_t extended_error, length;
     return run(extended_error, length);
-  } else {
-    kernel_state()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
-    return X_ERROR_IO_PENDING;
   }
+  kernel_state()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
+  return X_ERROR_IO_PENDING;
+}
+
+dword_result_t XamUserLogon_entry(lpqword_t xuids_ptr, dword_t flags,
+                                  pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  if (!xuids_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
+  LogonXuids xuids = {};
+  for (uint32_t i = 0; i < XUserMaxUserCount; ++i) {
+    xuids[i] = xuids_ptr[i];
+  }
+  return StartUserLogon(xuids, flags, overlapped_ptr.guest_address());
 }
 DECLARE_XAM_EXPORT1(XamUserLogon, kUserProfiles, kImplemented);
 
 dword_result_t XamUserLogonEx_entry(pointer_t<X_PROFILEENUMRESULT> profile_ptr,
                                     dword_t flags,
                                     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  auto run = [profile_ptr, flags](uint32_t& extended_error,
-                                  uint32_t& length) -> X_RESULT {
-    X_STATUS result = X_ERROR_SUCCESS;
+  if (!profile_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
 
-    extended_error = X_HRESULT_FROM_WIN32(result);
-    length = 0;
+  const auto* profiles =
+      kernel_memory()->TranslateVirtual<const X_PROFILEENUMRESULT*>(
+          profile_ptr.guest_address());
+  LogonXuids xuids = {};
+  for (uint32_t i = 0; i < XUserMaxUserCount; ++i) {
+    xuids[i] = profiles[i].xuid_offline;
+  }
+  return StartUserLogon(xuids, flags, overlapped_ptr.guest_address());
+}
+DECLARE_XAM_EXPORT1(XamUserLogonEx, kUserProfiles, kImplemented);
 
-    return result;
-  };
+dword_result_t XamAreMixedAccountsSignedIn_entry() {
+  bool has_live = false;
+  bool has_local = false;
+  for (uint32_t i = 0; i < XUserMaxUserCount; ++i) {
+    if (const auto* profile = kernel_state()->xam_state()->GetUserProfile(i)) {
+      (profile->IsLiveEnabled() ? has_live : has_local) = true;
+    }
+  }
+  return has_live && has_local;
+}
+DECLARE_XAM_EXPORT1(XamAreMixedAccountsSignedIn, kUserProfiles, kImplemented);
 
-  if (!overlapped_ptr) {
-    uint32_t extended_error, length = 0;
-    return run(extended_error, length);
-  } else {
-    kernel_state()->CompleteOverlappedDeferredEx(run, overlapped_ptr);
+dword_result_t XamUserGetUsersMissingAvatars_entry(
+    lpdword_t user_mask_ptr, pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  if (user_mask_ptr) {
+    *user_mask_ptr = 0;
+  }
+  if (overlapped_ptr) {
+    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr,
+                                                X_ERROR_SUCCESS);
     return X_ERROR_IO_PENDING;
   }
+  return X_ERROR_SUCCESS;
 }
-DECLARE_XAM_EXPORT1(XamUserLogonEx, kUserProfiles, kSketchy);
+DECLARE_XAM_EXPORT1(XamUserGetUsersMissingAvatars, kUserProfiles, kStub);
+
+dword_result_t XamGetUserNeedTFA_entry(dword_t user_index, lpdword_t error_ptr,
+                                       lpdword_t needed_ptr) {
+  if (user_index >= XUserMaxUserCount) {
+    return X_E_INVALIDARG;
+  }
+  if (!error_ptr || !needed_ptr) {
+    return 0x80004003;
+  }
+  *error_ptr = 0;
+  *needed_ptr = 0;
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamGetUserNeedTFA, kUserProfiles, kStub);
+
+dword_result_t XamSetUserNeedTFA_entry(dword_t user_index, dword_t error,
+                                       dword_t needed) {
+  return user_index < XUserMaxUserCount ? X_ERROR_SUCCESS : X_E_INVALIDARG;
+}
+DECLARE_XAM_EXPORT1(XamSetUserNeedTFA, kUserProfiles, kStub);
+
+dword_result_t XamGetUserPresetWindowsLiveCreds_entry(
+    dword_t user_index, qword_t xuid, lpvoid_t email_ptr, dword_t email_length,
+    lpvoid_t password_ptr, dword_t password_length) {
+  return X_E_NO_SUCH_USER;
+}
+DECLARE_XAM_EXPORT1(XamGetUserPresetWindowsLiveCreds, kUserProfiles, kStub);
+
+dword_result_t XamSetUserPresetWindowsLiveCreds_entry(dword_t user_index,
+                                                      qword_t xuid,
+                                                      lpvoid_t email_ptr,
+                                                      lpvoid_t password_ptr) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamSetUserPresetWindowsLiveCreds, kUserProfiles, kStub);
+
+dword_result_t XamIsDataCenterMode_entry() { return 0; }
+DECLARE_XAM_EXPORT1(XamIsDataCenterMode, kNone, kImplemented);
 
 // THREE arguments, and the third is an overlapped. The real export memsets a
 // 0x3EC message, copies the caller's 0x3E8 manifest in behind a leading user

@@ -173,6 +173,10 @@ void XuiSceneDialog::OnDraw(ImGuiIO& io) {
 
   PumpInput();
 
+  if (!screen_ && GamepadCloseRequested()) {
+    open = false;
+  }
+
   ImGui::End();
   if (!open) {
     Close();

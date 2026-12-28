@@ -12,6 +12,7 @@
 
 #include <bitset>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -126,6 +127,10 @@ class ProfileManager {
 
   void Logout(const uint8_t user_index, bool notify = true);
   void LoginMultiple(const std::map<uint8_t, uint64_t>& profiles);
+  void ConnectSignedInUser();
+
+  std::optional<GpdInfoProfile> ReadSignedOutProfile(
+      uint64_t xuid, uint64_t* out_offline_xuid);
 
   bool LoadAccount(const uint64_t xuid);
 

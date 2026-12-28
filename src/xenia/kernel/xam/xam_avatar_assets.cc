@@ -13,9 +13,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include "xenia/base/byte_order.h"
@@ -225,30 +223,6 @@ void WriteSkeleton(uint8_t* joints, bool mirror,
   }
 }
 
-// Which textures went into guest memory TILED, keyed by the address of their
-// base data.
-//
-// A texture is tiled or not as a whole, so its mip levels have to be laid out
-// the same way as its base - the GPU reads them all through one format. But
-// the tiling decision comes from bit 193 of the pack's texture header, not
-// from the Format dword, and the record we hand the guest carries only the
-// Format. GenerateAvatarMipMaps runs later with nothing but that record, so
-// the flag has to be carried across here rather than re-derived from a format
-// bit nobody has identified.
-std::mutex tiled_mutex;
-std::map<uint32_t, bool> tiled_textures;
-
-void NoteTextureTiling(uint32_t data_guest, bool tiled) {
-  std::lock_guard<std::mutex> lock(tiled_mutex);
-  tiled_textures[data_guest] = tiled;
-}
-
-bool TextureWasTiled(uint32_t data_guest) {
-  std::lock_guard<std::mutex> lock(tiled_mutex);
-  const auto found = tiled_textures.find(data_guest);
-  return found != tiled_textures.end() && found->second;
-}
-
 void WriteTextureRecord(uint8_t* record, const avatar::RawTexture& texture,
                         uint32_t data_guest) {
   Put32(record, texture.format);
@@ -418,13 +392,6 @@ bool WriteModel(const avatar::RawModel& model,
     uint8_t* out = cpu + model.textures_offset + index * kTextureBytes;
     WriteTextureRecord(out, *chosen, gpu_guest + slot.gpu_offset);
     WriteTextureData(*chosen, gpu + slot.gpu_offset, slot.gpu_size);
-    // Exactly the condition WriteTextureData tiles on.
-    uint32_t noted_blocks = 4;
-    uint32_t noted_bytes_log2 = 4;
-    NoteTextureTiling(
-        gpu_guest + slot.gpu_offset,
-        chosen->tiled &&
-            BlockLayout(chosen->format, &noted_blocks, &noted_bytes_log2));
   }
   Put32(record, model.cpu_size);
   Put32(record + 0x04, model.gpu_size);
@@ -469,18 +436,26 @@ X_RESULT GenerateAvatarMipMaps(uint32_t assets_guest, uint32_t buffer_guest,
   }
   const uint32_t model_count = Get32(assets + 0x08);
   const uint32_t models_guest = Get32(assets + 0x10);
-  if (!model_count || !models_guest) {
+  const uint32_t carryable_guest = Get32(assets + 0x04);
+  std::vector<uint32_t> models;
+  for (uint32_t m = 0; m < model_count && models_guest; ++m) {
+    models.push_back(models_guest + m * kModelBytes);
+  }
+  if (carryable_guest) {
+    models.push_back(carryable_guest + 4 + kInfoBytes);
+  }
+  if (!buffer_guest || (buffer_guest & (kTextureAlignment - 1))) {
+    XELOGW("XamAvatarGenerateMipMaps: buffer {:08X} is not usable",
+           buffer_guest);
     return X_ERROR_SUCCESS;
   }
-  uint8_t* buffer =
-      buffer_guest ? memory->TranslateVirtual<uint8_t*>(buffer_guest) : nullptr;
+  uint8_t* buffer = memory->TranslateVirtual<uint8_t*>(buffer_guest);
   uint32_t used = 0;
   uint32_t filled = 0;
-  std::vector<uint8_t> source;
-  std::vector<uint8_t> level;
-  for (uint32_t m = 0; m < model_count; ++m) {
-    uint8_t* model =
-        memory->TranslateVirtual<uint8_t*>(models_guest + m * kModelBytes);
+  std::vector<uint8_t*> records;
+  for (const uint32_t model_guest : models) {
+    const uint8_t* model =
+        memory->TranslateVirtual<const uint8_t*>(model_guest);
     if (!model) {
       break;
     }
@@ -529,123 +504,44 @@ X_RESULT GenerateAvatarMipMaps(uint32_t assets_guest, uint32_t buffer_guest,
       if (!record) {
         break;
       }
-      const uint32_t format = Get32(record);
-      const uint32_t width = Get32(record + 0x04);
-      const uint32_t height = Get32(record + 0x08);
-      const uint32_t slice_size = Get32(record + 0x14);
-      const uint32_t slices = std::max(Get32(record + 0x20), 1u);
-      const uint32_t data_guest = Get32(record + 0x24);
-      uint32_t base_pitch = 0;
-      if (!data_guest || width < 2 || height < 2 ||
-          !avatar::TextureSliceBytes(format, width, height, &base_pitch)) {
-        continue;
-      }
-      const uint8_t* data =
-          memory->TranslateVirtual<const uint8_t*>(data_guest);
-      if (!data) {
-        continue;
-      }
-      // A TILED base gets no chain.
-      //
-      // EncodeTextureSlice lays a level out linearly, and a texture is tiled
-      // or not as a whole - the GPU reads every level through the one format -
-      // so a linear chain under a tiled base is read as noise, which is the
-      // block corruption on large garments. Tiling the levels instead is not
-      // the answer either: tiled storage rounds BOTH dimensions of every level
-      // up to a 32x32 block tile, so one 256x256 DXT1 chain would want ~73 KB
-      // a slice and the title only ever hands us 400 KB for all of them - that
-      // buffer is sized for linear chains. What layout the console uses for a
-      // tiled texture's mips has not been read, so these keep the one level
-      // they came with, exactly as they did before this pass existed.
-      if (TextureWasTiled(data_guest)) {
-        continue;
-      }
-      // Everything below the base, halving until 1x1.
-      uint32_t levels = 1;
-      uint32_t chain = 0;
-      for (uint32_t w = width, h = height; w > 1 || h > 1;) {
-        w = std::max(w >> 1, 1u);
-        h = std::max(h >> 1, 1u);
-        const uint32_t bytes = avatar::TextureSliceBytes(format, w, h, nullptr);
-        if (!bytes) {
-          break;
-        }
-        chain += bytes * slices;
-        ++levels;
-      }
-      if (levels < 2 || !buffer || uint64_t(used) + chain > buffer_size) {
-        continue;
-      }
-      const uint32_t chain_guest = buffer_guest + used;
-      uint8_t* out = buffer + used;
-      used += chain;
-      // SLICE MAJOR. Texture_c::GenerateMipData stores the bytes per slice at
-      // +0x10 and the total at +0x18, so every slice's levels sit together and
-      // slice s starts at s * (total / slices).
-      const uint32_t per_slice = chain / slices;
-      bool ok = true;
-      for (uint32_t slice = 0; slice < slices && ok; ++slice) {
-        source.assign(size_t(width) * height * 4, 0);
-        if (!avatar::DecodeTextureSlice(data + size_t(slice) * slice_size,
-                                        slice_size, format, width, height,
-                                        base_pitch, source.data())) {
-          ok = false;
-          break;
-        }
-        // This slice's levels, one after another, from its own base.
-        uint32_t w = width;
-        uint32_t h = height;
-        uint32_t at = 0;
-        for (uint32_t l = 1; l < levels; ++l) {
-          const uint32_t pw = w;
-          const uint32_t ph = h;
-          w = std::max(w >> 1, 1u);
-          h = std::max(h >> 1, 1u);
-          // Box filter from the level above, which `source` still holds.
-          level.assign(size_t(w) * h * 4, 0);
-          for (uint32_t y = 0; y < h; ++y) {
-            for (uint32_t x = 0; x < w; ++x) {
-              uint32_t sum[4] = {};
-              for (uint32_t k = 0; k < 4; ++k) {
-                const uint32_t sx = std::min(x * 2 + (k & 1), pw - 1);
-                const uint32_t sy = std::min(y * 2 + (k >> 1), ph - 1);
-                const uint8_t* p = source.data() + (size_t(sy) * pw + sx) * 4;
-                for (uint32_t c = 0; c < 4; ++c) {
-                  sum[c] += p[c];
-                }
-              }
-              uint8_t* d = level.data() + (size_t(y) * w + x) * 4;
-              for (uint32_t c = 0; c < 4; ++c) {
-                d[c] = uint8_t(sum[c] / 4);
-              }
-            }
-          }
-          uint32_t pitch = 0;
-          const uint32_t bytes =
-              avatar::TextureSliceBytes(format, w, h, &pitch);
-          if (!bytes || !avatar::EncodeTextureSlice(
-                            level.data(), format, w, h, pitch,
-                            out + slice * per_slice + at, bytes)) {
-            ok = false;
-            break;
-          }
-          at += bytes;
-          source.swap(level);
-        }
-      }
-      if (!ok) {
-        used -= chain;
-        continue;
-      }
-      // The four fields Texture_c::GenerateMipData clears on entry and fills on
-      // success - bytes per slice, total bytes, level count, and the buffer the
-      // caller handed in.
-      Put32(record + 0x10, per_slice);
-      Put32(record + 0x18, chain);
-      Put32(record + 0x1C, levels);
-      Put32(record + 0x28, chain_guest);
-      ++filled;
+      records.push_back(record);
     }
+  }
+  std::ranges::stable_sort(records, [](const uint8_t* a, const uint8_t* b) {
+    return uint64_t(Get32(a + 0x04)) * Get32(a + 0x08) >
+           uint64_t(Get32(b + 0x04)) * Get32(b + 0x08);
+  });
+  for (uint8_t* record : records) {
+    const uint32_t format = Get32(record);
+    const uint32_t width = Get32(record + 0x04);
+    const uint32_t height = Get32(record + 0x08);
+    const uint32_t slice_size = Get32(record + 0x14);
+    const uint32_t slices = std::max(Get32(record + 0x20), 1u);
+    const uint32_t data_guest = Get32(record + 0x24);
+    const uint8_t* data =
+        data_guest ? memory->TranslateVirtual<const uint8_t*>(data_guest)
+                   : nullptr;
+    const avatar::MipChain chain =
+        avatar::MeasureMipChain(format, width, height);
+    const uint64_t total = uint64_t(chain.bytes) * slices;
+    if (!data || chain.levels < 2 || used + total > buffer_size) {
+      continue;
+    }
+    bool ok = true;
+    for (uint32_t slice = 0; slice < slices && ok; ++slice) {
+      ok = avatar::WriteMipChain(
+          data + size_t(slice) * slice_size, slice_size, format, width, height,
+          buffer + used + size_t(slice) * chain.bytes, chain.bytes);
+    }
+    if (!ok) {
+      continue;
+    }
+    Put32(record + 0x10, uint32_t(total));
+    Put32(record + 0x18, chain.bytes);
+    Put32(record + 0x1C, chain.levels);
+    Put32(record + 0x28, buffer_guest + used);
+    used += uint32_t(total);
+    ++filled;
   }
   XELOGW(
       "XamAvatarGenerateMipMaps: {} texture(s) given mip chains, {} of {} "
@@ -661,13 +557,6 @@ X_RESULT BuildAvatarAssets(const uint8_t* metadata, size_t metadata_size,
   if (!catalog) {
     XELOGW("XamAvatarGetAssets: the Avatar update is not installed");
     return X_E_FAIL;
-  }
-  {
-    // Addresses inside the GPU arena are reused by the next build, so the
-    // tiling notes from the previous one would otherwise outlive their
-    // textures.
-    std::lock_guard<std::mutex> lock(tiled_mutex);
-    tiled_textures.clear();
   }
   auto* memory = kernel_memory();
   uint8_t* result =

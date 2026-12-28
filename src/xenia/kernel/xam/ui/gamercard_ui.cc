@@ -720,6 +720,14 @@ void GamercardUI::SaveAccountData() {
   account.ToggleLiveFlag(gamercardValues_.is_live_enabled);
   account.SetXboxLiveServiceProvider(gamercardValues_.account_service_provider);
 
+  if (gamercardValues_.is_live_enabled && !account.xuid_online) {
+    account.xuid_online =
+        kernel_state()->xam_state()->profile_manager()->GenerateXuidOnline();
+    account.SetSubscriptionTier(
+        X_XAMACCOUNTINFO::AccountSubscriptionTier::kSubscriptionTierGold);
+    account.SetXboxLiveServiceProvider(X_XAMACCOUNTINFO::ProductionNet);
+  }
+
   const std::u16string gamertag =
       xe::to_utf16(std::string(gamercardValues_.gamertag));
   std::ranges::fill(account.gamertag, u'\0');

@@ -30,6 +30,7 @@ xe::cpu::Export* RegisterExport_xam(xe::cpu::Export* export_entry);
 void RecordLaunchOrigin();
 void ReloadForLaunch();
 void CloseOpenedContentFiles();
+std::string FindSystemPackage(const std::string_view index_name);
 // Deletes the My Games launch shortcut xam_user.cc made for a title.
 void RemoveLaunchShortcut(uint32_t title_id);
 
@@ -110,7 +111,10 @@ struct HubJoinTarget {
   std::string reason;     // why not, for the app to show
 };
 HubJoinTarget FindHubJoinTarget(uint32_t title_id, const std::string& update,
-                                const std::string& hash);
+                                const std::string& hash,
+                                uint64_t friend_xuid = 0);
+bool StartHubJoin(uint64_t inviter_xuid, uint32_t title_id,
+                  const HubJoinTarget& target);
 // Activates the update, launches the game, and leaves the friend's session to
 // be accepted once the game listens. False when it cannot start.
 bool StartHubJoin(uint64_t inviter_xuid, uint32_t title_id,

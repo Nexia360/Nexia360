@@ -11,6 +11,7 @@
 #define XENIA_KERNEL_XAM_UI_CREATE_PROFILE_UI_H_
 
 #include "xenia/kernel/xam/xam_ui.h"
+#include "xenia/kernel/xam/xui_create_profile.h"
 
 #include <future>
 
@@ -43,7 +44,7 @@ class CreateProfileUI final : public XamDialog {
     Initialize();
   }
 
-  ~CreateProfileUI() = default;
+  ~CreateProfileUI();
 
   static std::optional<GamerPictureKey> GetDefaultGamerPictureKey();
 
@@ -51,9 +52,16 @@ class CreateProfileUI final : public XamDialog {
   void OnDraw(ImGuiIO& io) override;
 
   void Initialize();
+  void DrawConsoleScreens(ImGuiIO& io);
+  void AskForName(const std::string& title);
+  void CloseConsoleScreen();
 
   Emulator* emulator_;
   bool pending_close_ = false;
+  bool started_ = false;
+  bool use_console_screens_ = false;
+  bool picture_shown_ = false;
+  std::unique_ptr<xui::CreateProfileScreen> screen_;
   CreateProfileUIArgs create_profile_args_ = {};
 };
 

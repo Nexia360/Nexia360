@@ -383,7 +383,7 @@ void ConsoleSettingsDialog::OnDraw(ImGuiIO& io) {
       ImGui::IsMouseClicked(ImGuiMouseButton_Right) &&
       !ImGui::IsAnyItemHovered() && capturing_keybind_.empty();
 
-  if (imgui_drawer()->WasGamepadBJustReleased() || right_click_dismiss) {
+  if (GamepadCloseRequested() || right_click_dismiss) {
     dialog_open = false;
   }
 

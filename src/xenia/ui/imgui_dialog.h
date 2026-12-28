@@ -41,6 +41,8 @@ class ImGuiDialog {
   // child closes and pops off.
   bool IsTopmostDialog() const;
 
+  bool GamepadCloseRequested() const;
+
  protected:
   ImGuiDialog(ImGuiDrawer* imgui_drawer);
 

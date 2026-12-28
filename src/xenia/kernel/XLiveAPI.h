@@ -178,6 +178,7 @@ class XLiveAPI {
   static std::string BuildEndpoint(std::string endpoint);
 
   void Init();
+  void ConnectSignedInUser();
 
   // Asks for consent, then (if given) adds the inbound firewall rules behind
   // a UAC prompt. No-op when there is no window to ask in.
@@ -493,7 +494,7 @@ class XLiveAPI {
 
   void XSessionCreate(uint64_t sessionId, XGI_SESSION_CREATE* data);
 
-  SessionObjectJSON XSessionGet(uint64_t sessionId);
+  SessionObjectJSON XSessionGet(uint64_t sessionId, uint32_t title_id = 0);
 
   std::vector<X_TITLE_SERVER> GetServers();
 

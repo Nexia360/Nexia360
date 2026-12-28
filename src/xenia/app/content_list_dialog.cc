@@ -239,7 +239,7 @@ void ContentListDialog::OnDraw(ImGuiIO& io) {
     ImGui::EndTabBar();
   }
 
-  if (!dialog_open) {
+  if (!dialog_open || GamepadCloseRequested()) {
     Close();
     ImGui::End();
     emulator_window_.ToggleContentListDialog();

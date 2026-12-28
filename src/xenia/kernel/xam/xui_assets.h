@@ -60,14 +60,13 @@ bool ExtractFlashModule(const std::filesystem::path& image,
 
 uint32_t XexFileVersion(const std::filesystem::path& path);
 
+std::string PlainFlashName(const std::string& name);
+
 // EVERY file the NAND's own directory names - the modules, their .xexp2
 // patches, the typefaces, crl/dae/secdata and the rest - written into out_dir
 // under its name on the chip, read through the chip's block map so a
-// fragmented file (xam) comes out whole. Nothing is held back: where out_dir
-// already holds a newer version of a module, the chip's copy goes in beside it
-// as $flash_<name>, which is where the loader looks second, rather than being
-// dropped. ok is false when no filesystem root could be found, and
-// package_count is the number of files written.
+// fragmented file (xam) comes out whole. ok is false when no filesystem root
+// could be found, and package_count is the number of files written.
 AssetInstallReport ExtractFlashFiles(const std::filesystem::path& image,
                                      const std::filesystem::path& out_dir);
 
@@ -79,8 +78,12 @@ AssetInstallReport InstallFromSystemUpdate(
     const std::filesystem::path& directory,
     const std::filesystem::path& out_dir);
 
-// The packages InstallFromSystemUpdate writes, so a caller can tell whether
-// the step still needs to run.
+AssetInstallReport InstallFromDashboardModules(
+    const std::filesystem::path& dashboard,
+    const std::filesystem::path& out_dir, bool replace);
+
+// The packages the system update provides, so a caller can tell whether the
+// step still needs to run.
 const std::vector<std::string>& SystemUpdatePackageNames();
 
 // A tree produced by the packaging tool: holds nexia-ui.json plus modules/ and

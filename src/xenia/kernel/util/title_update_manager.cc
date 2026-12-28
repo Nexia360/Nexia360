@@ -140,7 +140,8 @@ std::string TitleUpdateManager::SanitizeId(const std::string& name) {
 
 bool TitleUpdateManager::ReadXexpVersion(const std::filesystem::path& xexp,
                                          std::string& out_version,
-                                         uint32_t& out_value) {
+                                         uint32_t& out_value,
+                                         uint32_t* out_base) {
   FILE* f = xe::filesystem::OpenFile(xexp, "rb");
   if (!f) {
     return false;
@@ -168,12 +169,16 @@ bool TitleUpdateManager::ReadXexpVersion(const std::filesystem::path& xexp,
     return false;
   }
   const auto* header = reinterpret_cast<const xex2_header*>(buffer.data());
-  xex2_opt_execution_info* exec = nullptr;
-  if (!cpu::XexModule::GetOptHeader(header, XEX_HEADER_EXECUTION_INFO, &exec) ||
-      !exec) {
+  xex2_opt_delta_patch_descriptor* patch = nullptr;
+  if (!cpu::XexModule::GetOptHeader(header, XEX_HEADER_DELTA_PATCH_DESCRIPTOR,
+                                    &patch) ||
+      !patch) {
     return false;
   }
-  xex2_version version = exec->version();
+  const xex2_version version = patch->target_version();
+  if (out_base) {
+    *out_base = patch->source_version_value;
+  }
   out_value = version.value;
   out_version = fmt::format("{}.{}.{}.{}", uint32_t(version.major),
                             uint32_t(version.minor), uint32_t(version.build),
@@ -284,6 +289,64 @@ void TitleUpdateManager::EnsureHashes(uint32_t title_id) {
   if (changed) {
     SaveManifest(title_id, active, entries);
   }
+}
+
+std::filesystem::path TitleUpdateManager::FindXexp(
+    const std::filesystem::path& update) {
+  std::error_code ec;
+  const auto main = update / "default.xexp";
+  if (std::filesystem::is_regular_file(main, ec)) {
+    return main;
+  }
+  for (const auto& file : std::filesystem::recursive_directory_iterator(
+           update, std::filesystem::directory_options::skip_permission_denied,
+           ec)) {
+    if (file.is_regular_file(ec) && file.path().extension() == ".xexp") {
+      return file.path();
+    }
+  }
+  return {};
+}
+
+void TitleUpdateManager::EnsureVersions(uint32_t title_id) {
+  std::string active;
+  std::vector<TitleUpdateEntry> entries;
+  if (!LoadManifest(title_id, active, entries)) {
+    return;
+  }
+
+  bool changed = false;
+  for (auto& e : entries) {
+    if (e.version_value) {
+      continue;
+    }
+    std::string version;
+    uint32_t value = 0;
+    if (ReadXexpVersion(FindXexp(update_dir(title_id, e.id)), version, value) &&
+        value) {
+      e.version = version;
+      e.version_value = value;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    SaveManifest(title_id, active, entries);
+  }
+}
+
+uint32_t TitleUpdateManager::GetBaseVersion(uint32_t title_id) const {
+  for (const auto& entry : List(title_id)) {
+    std::string version;
+    uint32_t value = 0;
+    uint32_t base = 0;
+    if (ReadXexpVersion(FindXexp(update_dir(title_id, entry.id)), version,
+                        value, &base) &&
+        base) {
+      return base;
+    }
+  }
+  return 0;
 }
 
 std::filesystem::path TitleUpdateManager::GetContentRoot(uint32_t title_id,
@@ -759,7 +822,7 @@ std::string TitleUpdateManager::ImportFromContent(
   uint32_t version_value = 0;
   std::string parsed_version;
   uint32_t parsed_value = 0;
-  if (ReadXexpVersion(src_dir / "default.xexp", parsed_version, parsed_value)) {
+  if (ReadXexpVersion(FindXexp(src_dir), parsed_version, parsed_value)) {
     version = parsed_version;
     version_value = parsed_value;
   }
@@ -789,7 +852,7 @@ std::string TitleUpdateManager::ImportFromContent(
     return duplicate_of;
   }
 
-  std::string id = MakeUniqueId(title_id, version, entries);
+  std::string id = MakeUniqueId(title_id, source_dirname, entries);
 
   std::error_code ec;
   std::filesystem::create_directories(library_root(title_id), ec);
@@ -996,6 +1059,7 @@ void TitleUpdateManager::MigrateAllLegacy() {
       continue;
     }
     MigrateLegacyLibraryLayout(title_id);
+    EnsureVersions(title_id);
   }
 }
 

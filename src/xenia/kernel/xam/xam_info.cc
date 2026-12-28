@@ -1428,14 +1428,25 @@ dword_result_t XamNetworkStorageGetStatus_entry(dword_t arg0, dword_t arg1) {
 DECLARE_XAM_EXPORT1(XamNetworkStorageGetStatus, kNone, kStub);
 
 dword_result_t XamPackageManagerFindPackageContainingIndexedXEX_entry(
-    dword_t unknown1, dword_t unknown2, dword_t unknown3, lpvoid_t result_ptr) {
+    lpstring_t name, lpvoid_t path_ptr, dword_t path_size,
+    lpdword_t result_ptr) {
   if (!result_ptr) {
     return X_E_INVALIDARG;
   }
-  return X_HRESULT_FROM_WIN32(X_ERROR_NOT_FOUND);
+  const std::string path =
+      name && path_ptr ? FindSystemPackage(name.value()) : std::string();
+  if (path.empty()) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_NOT_FOUND);
+  }
+  if (path.size() >= path_size) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_INSUFFICIENT_BUFFER);
+  }
+  xe::string_util::copy_truncating(path_ptr.as<char*>(), path, path_size);
+  *result_ptr = 0;
+  return X_E_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamPackageManagerFindPackageContainingIndexedXEX, kNone,
-                    kStub);
+                    kSketchy);
 
 dword_result_t XamPackageManagerGetExperienceMode_entry(lpdword_t mode_ptr) {
   if (mode_ptr) {

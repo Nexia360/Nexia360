@@ -47,34 +47,11 @@ namespace xna {
 namespace {
 
 constexpr uint32_t kAvatarTitleId = 0xFFFE07DFu;
-constexpr float kFallbackAnimationSeconds = 3.0f;
 constexpr uint32_t kWireMale = 1;
 constexpr uint32_t kWireFemale = 0;
 
-struct Renderer {
-  std::atomic<bool> ready{false};
-  std::mutex mutex;
-  avatar::Description description;
-  std::shared_ptr<const avatar::Scene> scene;
-};
-
-struct Animation {
-  uint32_t preset = 0;
-  std::shared_ptr<const avatar::Clip> clip;
-};
-
-std::mutex registry_mutex;
-std::map<uint32_t, std::shared_ptr<Renderer>> renderers;
-std::map<uint32_t, Animation> animations;
-std::atomic<uint32_t> next_handle{0x100};
 std::mutex random_mutex;
 std::mt19937 random_generator{std::random_device{}()};
-
-std::shared_ptr<Renderer> FindRenderer(uint32_t handle) {
-  std::lock_guard<std::mutex> lock(registry_mutex);
-  auto found = renderers.find(handle);
-  return found == renderers.end() ? nullptr : found->second;
-}
 
 XnaAvatarDescriptionBytes Serialize(const avatar::Description& description) {
   return avatar::SerializeDescription(description);
@@ -89,12 +66,6 @@ uint64_t SlotXuid(uint32_t slot) {
   auto* profile =
       profiles ? profiles->GetProfile(static_cast<uint8_t>(slot)) : nullptr;
   return profile ? profile->xuid() : 0;
-}
-
-void CopyMatrices(const avatar::Matrix* local, float* out) {
-  for (uint32_t j = 0; j < avatar::kBoneCount; ++j) {
-    std::memcpy(out + j * 16, local[j].data(), 16 * sizeof(float));
-  }
 }
 
 bool ReadPackageFile(const std::filesystem::path& package,
@@ -523,187 +494,6 @@ bool XnaAvatarWriteProfileFile(uint64_t xuid,
   return bool(file);
 }
 
-uint32_t XnaAvatarCreateRenderer(const uint8_t* description, size_t size) {
-  const uint32_t handle = next_handle.fetch_add(1);
-  auto renderer = std::make_shared<Renderer>();
-  avatar::Catalog* catalog = XnaAvatarCatalog();
-  renderer->description =
-      avatar::DescriptionFromBytes(catalog, description, size);
-  {
-    std::lock_guard<std::mutex> lock(registry_mutex);
-    renderers[handle] = renderer;
-  }
-  std::thread([renderer, catalog, handle] {
-    std::shared_ptr<const avatar::Scene> scene;
-    if (catalog) {
-      scene = std::make_shared<const avatar::Scene>(
-          avatar::BuildScene(*catalog, renderer->description));
-      XELOGI("[xna] avatar: renderer {} ready with {} parts", handle,
-             scene->parts.size());
-    } else {
-      XELOGW(
-          "[xna] avatar: renderer {} has no avatar assets - install the "
-          "Avatar update (AvatarAssetPack.toc) to see avatars",
-          handle);
-    }
-    {
-      std::lock_guard<std::mutex> lock(renderer->mutex);
-      renderer->scene = scene;
-    }
-    renderer->ready.store(true);
-  }).detach();
-  return handle;
-}
-
-bool XnaAvatarRendererReady(uint32_t handle) {
-  auto renderer = FindRenderer(handle);
-  return !renderer || renderer->ready.load();
-}
-
-bool XnaAvatarDestroyRenderer(uint32_t handle) {
-  std::lock_guard<std::mutex> lock(registry_mutex);
-  return renderers.erase(handle) != 0;
-}
-
-void XnaAvatarDraw(uint32_t handle, const float* world, const float* view,
-                   const float* projection, const float* light_color,
-                   const float* light_direction, const float* ambient,
-                   const uint32_t* expression, const float* bones) {
-  auto renderer = FindRenderer(handle);
-  if (!renderer || !renderer->ready.load()) {
-    return;
-  }
-  std::shared_ptr<const avatar::Scene> scene;
-  {
-    std::lock_guard<std::mutex> lock(renderer->mutex);
-    scene = renderer->scene;
-  }
-  if (!scene || scene->parts.empty()) {
-    return;
-  }
-  XnaGpuDraw target;
-  if (!XnaAvatarCaptureTarget(&target)) {
-    return;
-  }
-  avatar::Matrix local[avatar::kMaxJoints];
-  for (uint32_t j = 0; j < avatar::kMaxJoints; ++j) {
-    if (j < avatar::kBoneCount) {
-      std::memcpy(local[j].data(), bones + j * 16, 16 * sizeof(float));
-    } else {
-      local[j] = avatar::Identity();
-    }
-  }
-  avatar::Matrix skin[avatar::kMaxJoints];
-  avatar::SkinMatrices(scene->skeleton, local, skin);
-  avatar::Matrix carry_skin[avatar::kMaxJoints];
-  if (scene->carryable) {
-    const float length =
-        scene->carryable->joints ? scene->carryable->joints->Length() : 0.0f;
-    const double now = std::chrono::duration<double>(
-                           std::chrono::steady_clock::now().time_since_epoch())
-                           .count();
-    const float seconds =
-        length > 0.0f ? float(std::fmod(now, double(length))) : 0.0f;
-    avatar::Matrix carry_local[avatar::kMaxJoints];
-    avatar::SampleCarryable(*scene->carryable, seconds, carry_local);
-    avatar::SkinMatrices(scene->carryable->skeleton, carry_local, carry_skin);
-  }
-  avatar::Matrix world_matrix;
-  avatar::Matrix view_matrix;
-  avatar::Matrix projection_matrix;
-  std::memcpy(world_matrix.data(), world, 16 * sizeof(float));
-  std::memcpy(view_matrix.data(), view, 16 * sizeof(float));
-  std::memcpy(projection_matrix.data(), projection, 16 * sizeof(float));
-  const avatar::Matrix world_view_projection = avatar::Multiply(
-      avatar::Multiply(world_matrix, view_matrix), projection_matrix);
-  avatar::Expression face;
-  face.mouth = expression[0];
-  face.left_eyebrow = expression[1];
-  face.right_eyebrow = expression[2];
-  face.left_eye = expression[3];
-  face.right_eye = expression[4];
-
-  size_t batch_total = 0;
-  for (const avatar::Part& part : scene->parts) {
-    batch_total += part.model->batches.size();
-  }
-  std::vector<std::vector<avatar::GpuVertex>> vertices(batch_total);
-  std::vector<XnaAvatarDrawBatch> batches;
-  batches.reserve(batch_total);
-  size_t slot = 0;
-  for (const avatar::Part& part : scene->parts) {
-    for (const avatar::Batch& batch : part.model->batches) {
-      std::vector<avatar::GpuVertex>& skinned = vertices[slot++];
-      avatar::SkinBatch(batch, part.carried ? carry_skin : skin, &skinned);
-      if (skinned.empty() || batch.indices.empty()) {
-        continue;
-      }
-      const avatar::Material material =
-          avatar::BuildMaterial(*scene, part, batch, face);
-      XnaAvatarDrawBatch draw;
-      draw.vertices = skinned.data();
-      draw.vertex_count = uint32_t(skinned.size());
-      draw.indices = batch.indices.data();
-      draw.index_count = uint32_t(batch.indices.size());
-      std::memcpy(draw.constants.world_view_projection,
-                  world_view_projection.data(), 16 * sizeof(float));
-      std::memcpy(draw.constants.world, world_matrix.data(),
-                  16 * sizeof(float));
-      for (int k = 0; k < 3; ++k) {
-        draw.constants.light_direction[k] = light_direction[k];
-        draw.constants.light_color[k] = light_color[k];
-        draw.constants.ambient[k] = ambient[k];
-      }
-      avatar::FillMaterialConstants(material, &draw.constants);
-      for (uint32_t i = 0; i < avatar::kLayerCount; ++i) {
-        draw.textures[i] = material.textures[i];
-        draw.texture_ids[i] = material.texture_ids[i];
-      }
-      batches.push_back(draw);
-    }
-  }
-  if (!batches.empty()) {
-    XnaDirectDrawAvatar(target, batches.data(), uint32_t(batches.size()));
-  }
-}
-
-// AvatarRenderer.BindPose, computed the way RuntimeHost.xex computes it from
-// the joint records XamAvatarGetAssets hands it (its command 81 handler,
-// 8A1E2FA8): per joint, rotation x scale with the joint's offset from its
-// parent as the translation row, and for the ROOT, CreateRotationY(pi) x
-// rotation x scale with NO translation. The joint rotation is identity in
-// those records, and XNA initialises avatars with coordinate system 1, so
-// nothing is mirrored.
-//
-// This used to give the root its bind offset as a translation. The root sits
-// at the pelvis, 0.78 m up, so every bone a title derived from this pose sat
-// 0.78 m higher than on the console - CastleMiner's first-person hand, and the
-// item in it, came up to eye level and filled the screen.
-void XnaAvatarBindPose(uint32_t renderer_handle, float* out) {
-  avatar::Skeleton skeleton = avatar::MainSkeleton();
-  if (auto renderer = FindRenderer(renderer_handle)) {
-    std::lock_guard<std::mutex> lock(renderer->mutex);
-    skeleton = avatar::ScaledSkeleton(renderer->description);
-  }
-  for (uint32_t j = 0; j < avatar::kBoneCount; ++j) {
-    const uint32_t parent = skeleton.parents[j];
-    const bool root = parent >= j;
-    avatar::Matrix bind = avatar::Identity();
-    bind[0] = skeleton.scale[j][0];
-    bind[5] = skeleton.scale[j][1];
-    bind[10] = skeleton.scale[j][2];
-    if (root) {
-      bind[0] = -bind[0];
-      bind[10] = -bind[10];
-    } else {
-      for (int k = 0; k < 3; ++k) {
-        bind[12 + k] = skeleton.bind[j][k] - skeleton.bind[parent][k];
-      }
-    }
-    std::memcpy(out + j * 16, bind.data(), 16 * sizeof(float));
-  }
-}
-
 XnaAvatarDescriptionBytes XnaAvatarDescriptionForXuid(uint64_t xuid) {
   avatar::Description description;
   if (xuid && XnaAvatarLoadProfile(xuid, &description)) {
@@ -772,64 +562,6 @@ XnaAvatarManifestBytes XnaAvatarRandomManifest(int32_t wire_body) {
   return avatar::SerializeManifest(
       catalog,
       avatar::DescriptionFromBytes(catalog, bytes.data(), bytes.size()), 0);
-}
-
-float XnaAvatarHeight(const uint8_t* description, size_t size) {
-  return avatar::DescriptionHeight(
-      avatar::DescriptionFromBytes(nullptr, description, size));
-}
-
-uint32_t XnaAvatarBodyType(const uint8_t* description, size_t size) {
-  const avatar::Description parsed =
-      avatar::DescriptionFromBytes(nullptr, description, size);
-  return parsed.body ? kWireMale : kWireFemale;
-}
-
-uint32_t XnaAvatarCreateAnimation(uint32_t preset, float* length) {
-  const uint32_t handle = next_handle.fetch_add(1);
-  Animation animation;
-  animation.preset = preset;
-  const int32_t clip = avatar::PresetClip(preset);
-  avatar::Catalog* catalog = XnaAvatarCatalog();
-  if (catalog && clip >= 0) {
-    animation.clip = catalog->LoadClip(uint32_t(clip));
-  }
-  *length =
-      animation.clip ? animation.clip->Length() : kFallbackAnimationSeconds;
-  if (!animation.clip) {
-    XELOGW("[xna] avatar: animation preset {} (clip {}) is unavailable", preset,
-           clip);
-  }
-  std::lock_guard<std::mutex> lock(registry_mutex);
-  animations[handle] = animation;
-  return handle;
-}
-
-bool XnaAvatarDestroyAnimation(uint32_t handle) {
-  std::lock_guard<std::mutex> lock(registry_mutex);
-  return animations.erase(handle) != 0;
-}
-
-void XnaAvatarUpdateAnimation(uint32_t handle, float seconds,
-                              uint32_t* expression, float* bones) {
-  std::shared_ptr<const avatar::Clip> clip;
-  {
-    std::lock_guard<std::mutex> lock(registry_mutex);
-    auto found = animations.find(handle);
-    if (found != animations.end()) {
-      clip = found->second.clip;
-    }
-  }
-  for (uint32_t i = 0; i < 5; ++i) {
-    expression[i] = 0;
-  }
-  avatar::Matrix local[avatar::kMaxJoints];
-  if (clip) {
-    avatar::SamplePose(*clip, avatar::MainSkeleton(), seconds, local);
-  } else {
-    avatar::BindPose(avatar::MainSkeleton(), local);
-  }
-  CopyMatrices(local, bones);
 }
 
 }  // namespace xna

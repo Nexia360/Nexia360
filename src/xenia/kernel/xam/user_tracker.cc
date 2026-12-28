@@ -30,7 +30,6 @@
 #include "xenia/kernel/xam/user_tracker.h"
 #include "xenia/kernel/xam/xdbf/gpd_info.h"
 #include "xenia/kernel/xna/xna_avatar.h"
-#include "xenia/kernel/xna/xna_network_session.h"
 #include "xenia/ui/imgui_host_notification.h"
 
 DECLARE_int32(discord_presence_user_index);
@@ -1860,8 +1859,7 @@ std::vector<std::string> UserTracker::GetPlayingWith(UserProfile* user) {
   xuids.erase(user->xuid());
   xuids.erase(user->GetOnlineXUID());
 
-  std::vector<std::string> gamertags =
-      xe::kernel::xna::XnaSessionRemoteGamertags();
+  std::vector<std::string> gamertags;
 
   std::lock_guard<std::mutex> lock(playing_with_mutex_);
   if (xuids != playing_with_xuids_) {

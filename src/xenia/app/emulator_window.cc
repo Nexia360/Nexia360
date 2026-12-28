@@ -60,6 +60,7 @@
 #include "xenia/kernel/util/title_update_manager.h"
 #include "xenia/kernel/xam/avatar_editor/editor_session.h"
 #include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xam/ui/create_profile_ui.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xam/xam_state.h"
@@ -71,9 +72,7 @@
 #include "xenia/kernel/xconfig.h"
 #include "xenia/kernel/xna/xna_avatar_format.h"
 #include "xenia/kernel/xna/xna_dependencies.h"
-#include "xenia/kernel/xna/xna_direct.h"
 #include "xenia/kernel/xna/xna_launcher.h"
-#include "xenia/kernel/xna/xna_runtime_install.h"
 #include "xenia/ui/file_picker.h"
 #include "xenia/ui/graphics_provider.h"
 #include "xenia/ui/imgui_dialog.h"
@@ -297,6 +296,10 @@ ui::Presenter* EmulatorWindow::GetGraphicsSystemPresenter() const {
   return graphics_system ? graphics_system->presenter() : nullptr;
 }
 
+namespace {
+void PrepareDashboard();
+}  // namespace
+
 void EmulatorWindow::SetupGraphicsSystemPresenterPainting() {
   ShutdownGraphicsSystemPresenterPainting();
 
@@ -323,6 +326,7 @@ void EmulatorWindow::SetupGraphicsSystemPresenterPainting() {
                         immediate_drawer_.get());
     // With the console's UI assets imported, text entry uses the 360's own
     // keyboard; without them the ImGui one stays.
+    PrepareDashboard();
     kernel::xam::xui::InstallKeyboardBackend(
         presenter, immediate_drawer_.get(),
         kernel::xam::xui::DefaultAssetDirectory());
@@ -335,6 +339,7 @@ void EmulatorWindow::ReloadDashboardUIAssets() {
   if (!immediate_drawer_) {
     return;
   }
+  PrepareDashboard();
   kernel::xam::xui::InstallKeyboardBackend(
       GetGraphicsSystemPresenter(), immediate_drawer_.get(),
       kernel::xam::xui::DefaultAssetDirectory());
@@ -351,10 +356,14 @@ void EmulatorWindow::ShutdownGraphicsSystemPresenterPainting() {
 }
 
 void EmulatorWindow::OnEmulatorInitialized() {
-  if (!emulator_->kernel_state()
-           ->xam_state()
-           ->profile_manager()
-           ->GetAccountCount()) {
+  std::error_code ec;
+  if (!std::filesystem::exists(xe::filesystem::GetDashboardFolder(), ec)) {
+    AskForInitialSetup();
+    disable_hotkeys_ = true;
+  } else if (!emulator_->kernel_state()
+                  ->xam_state()
+                  ->profile_manager()
+                  ->GetAccountCount()) {
     new NoProfileDialog(imgui_drawer_.get(), this);
     disable_hotkeys_ = true;
   }
@@ -743,7 +752,7 @@ void EmulatorWindow::DisplayConfigDialog::OnDraw(ImGuiIO& io) {
 
   ImGui::End();
 
-  if (!dialog_open) {
+  if (!dialog_open || GamepadCloseRequested()) {
     Close();
     emulator_window_.ToggleDisplayConfigDialog();
     // `this` might have been destroyed by ToggleDisplayConfigDialog.
@@ -865,7 +874,7 @@ void EmulatorWindow::DlcTargetDialog::OnDraw(ImGuiIO& io) {
   }
 
   ImGui::SameLine();
-  if (ImGui::Button("Cancel") || !dialog_open) {
+  if (ImGui::Button("Cancel") || !dialog_open || GamepadCloseRequested()) {
     done_ = true;
     ImGui::End();
     Close();
@@ -949,6 +958,26 @@ void EmulatorWindow::ContentInstallDialog::OnDraw(ImGuiIO& io) {
   }
   ImGui::Spacing();
 
+  if (on_finished_) {
+    using State = Emulator::InstallState;
+    bool settled = true;
+    bool failed = false;
+    for (const auto& entry : *installation_entries_) {
+      failed |= entry.installation_state_ == State::failed;
+      settled &= entry.installation_state_ == State::installed ||
+                 entry.installation_state_ == State::failed;
+    }
+    if (settled) {
+      emulator_window_.app_context().CallInUIThreadDeferred(
+          std::exchange(on_finished_, nullptr));
+      if (!failed) {
+        Close();
+        ImGui::End();
+        return;
+      }
+    }
+  }
+
   ImGui::BeginDisabled(!is_everything_installed);
   if (ImGui::Button("Close")) {
     ImGui::EndDisabled();
@@ -958,7 +987,7 @@ void EmulatorWindow::ContentInstallDialog::OnDraw(ImGuiIO& io) {
   }
   ImGui::EndDisabled();
 
-  if (!dialog_open && is_everything_installed) {
+  if ((!dialog_open || GamepadCloseRequested()) && is_everything_installed) {
     Close();
     ImGui::End();
     return;
@@ -1020,7 +1049,7 @@ void EmulatorWindow::XMPConfigDialog::OnDraw(ImGuiIO& io) {
 
   ImGui::End();
 
-  if (!dialog_open) {
+  if (!dialog_open || GamepadCloseRequested()) {
     Close();
     emulator_window_.xmp_config_dialog_.release();
     return;
@@ -1068,12 +1097,6 @@ bool EmulatorWindow::Initialize() {
     xna_menu->AddChild(
         MenuItem::Create(MenuItem::Type::kString, "Install XNA Package...",
                          std::bind(&EmulatorWindow::InstallXnaPackage, this)));
-    xna_menu->AddChild(MenuItem::Create(
-        MenuItem::Type::kString, "Find XNA Dependencies...",
-        std::bind(&EmulatorWindow::FindXnaDependencies, this)));
-    xna_menu->AddChild(MenuItem::Create(
-        MenuItem::Type::kString, "Check Dependencies",
-        std::bind(&EmulatorWindow::ShowXnaDependencies, this)));
     xna_menu->AddChild(MenuItem::Create(
         MenuItem::Type::kString, "Avatar Editor...",
         std::bind(&EmulatorWindow::ToggleAvatarEditorDialog, this)));
@@ -1477,12 +1500,7 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
       ToggleFullscreen();
     } break;
     case ui::VirtualKey::kF12: {
-      if (e.is_shift_pressed()) {
-        // Shift+F12: the next hosted XNA frame, recorded draw by draw.
-        kernel::xna::XnaDirectCaptureNextFrame();
-      } else {
-        TakeScreenshot();
-      }
+      TakeScreenshot();
     } break;
 
     case ui::VirtualKey::kEscape: {
@@ -1716,11 +1734,6 @@ std::filesystem::path EmulatorWindow::DashboardFile(
   return xe::filesystem::GetDashboardFolder() / name;
 }
 
-namespace {
-size_t DropFlashPrefix(const std::filesystem::path& dashboard,
-                       bool replace_older);
-}  // namespace
-
 // Starting with nothing to run: play the boot animation, then the dashboard.
 //
 // The animation is a KERNEL CALL, not a title launch. AniStartBootAnimation
@@ -1744,7 +1757,7 @@ void EmulatorWindow::BootToDashboard() {
     return;
   }
 
-  DropFlashPrefix(dashboard.parent_path(), false);
+  PrepareDashboard();
 
   if (XFAILED(kernel::xboxkrnl::StartBootAnimation())) {
     XELOGI("Boot: no boot animation; going straight to the dash");
@@ -1912,7 +1925,7 @@ std::string PlaceStandInFonts(const std::filesystem::path& dashboard);
 std::shared_ptr<std::vector<Emulator::ContentInstallEntry>>
 EmulatorWindow::InstallContentPackages(
     const std::vector<std::filesystem::path>& paths,
-    const std::string& title_update_name) {
+    const std::string& title_update_name, std::function<void()> on_finished) {
   if (paths.empty()) {
     return nullptr;
   }
@@ -2053,6 +2066,9 @@ EmulatorWindow::InstallContentPackages(
     for (const auto& staging : *staging_dirs) {
       std::filesystem::remove_all(staging, ec);
     }
+    if (on_finished) {
+      on_finished();
+    }
     return nullptr;
   }
 
@@ -2083,7 +2099,8 @@ EmulatorWindow::InstallContentPackages(
     }
   }
 
-  auto start_install = [this, content_installation_status, staging_dirs]() {
+  auto start_install = [this, content_installation_status, staging_dirs,
+                        on_finished]() {
     auto installationThread =
         std::thread([this, content_installation_status, staging_dirs] {
           for (auto& entry : *content_installation_status) {
@@ -2097,7 +2114,7 @@ EmulatorWindow::InstallContentPackages(
     installationThread.detach();
 
     new ContentInstallDialog(imgui_drawer_.get(), *this,
-                             content_installation_status);
+                             content_installation_status, on_finished);
   };
 
   // The DLC dialog closes itself immediately (and calls straight through) when
@@ -2833,15 +2850,6 @@ void EmulatorWindow::ToggleXuiSceneDialog() {
       [this]() { xui_scene_dialog_ = nullptr; });
 }
 
-void EmulatorWindow::OnXnaTitleExit() {
-  if (emulator_->is_title_open()) {
-    emulator_->TerminateTitle(cvars::title_switch_clear_handles);
-  }
-  // Where a 360 title exit lands. Skipped when cold boot is off, which is the
-  // same rule startup follows.
-  BootToDashboard();
-}
-
 void EmulatorWindow::SwitchTitle() {
   auto xam = emulator_->kernel_state()->GetKernelModule<kernel::xam::XamModule>(
       "xam.xex");
@@ -3247,8 +3255,7 @@ EmulatorWindow::ControllerHotKey EmulatorWindow::ProcessControllerHotkey(
 
       if (selected_title_index < HotkeyTitleCount()) {
         app_context().CallInUIThread([this]() {
-          RunTitle(
-              recently_launched_titles_[selected_title_index].path_to_file);
+          RunTitle(listed_titles_[selected_title_index].path_to_file);
         });
       }
     } break;
@@ -3342,16 +3349,8 @@ EmulatorWindow::ControllerHotKey EmulatorWindow::ProcessControllerHotkey(
 
     // Titles may contain Unicode characters such as At World’s End
     // Must use ImGUI font that can render these Unicode characters
-    std::string title_name;
-
-    // Use filename if title name is empty
-    if (recently_launched_titles_[selected_title_index].title_name.empty()) {
-      title_name =
-          xe::path_to_utf8(recently_launched_titles_[selected_title_index]
-                               .path_to_file.filename());
-    } else {
-      title_name = recently_launched_titles_[selected_title_index].title_name;
-    }
+    const std::string title_name =
+        listed_titles_[selected_title_index].title_name;
 
     std::string title = fmt::format(
         "{}: {}\n\n{}", selected_title_index + 1, title_name,
@@ -3608,15 +3607,7 @@ xe::X_STATUS EmulatorWindow::RunTitle(
     return X_STATUS_NO_SUCH_FILE;
   }
 
-  if (const auto dashboard = xe::filesystem::GetDashboardFolder();
-      std::filesystem::exists(dashboard / "dash.xex", ec) ||
-      std::filesystem::exists(dashboard / "Xna_TitleLauncher.xex", ec)) {
-    DropFlashPrefix(dashboard, false);
-    const std::string fonts = PlaceStandInFonts(dashboard);
-    if (!fonts.empty()) {
-      XELOGE("{}", fonts);
-    }
-  }
+  PrepareDashboard();
 
   if (emulator_->is_title_open()) {
     auto xam =
@@ -3682,11 +3673,17 @@ xe::X_STATUS EmulatorWindow::RunTitle(
   if (result) {
     XELOGE("Failed to launch target: {:08X}", result);
 
-    if (!kernel::xna::XnaRuntimeInstallPending()) {
-      xe::ui::ImGuiDialog::ShowMessageBox(
-          imgui_drawer_.get(), "Title Launch Failed!",
-          "Failed to launch title.\n\nCheck nexia.log for technical details.");
-    }
+    const bool needs_setup =
+        result == X_STATUS_NOT_FOUND &&
+        kernel::xna::IsXnaPackage(abs_path, nullptr) &&
+        !std::filesystem::exists(DashboardFile("Xna_TitleLauncher.xex"), ec);
+    xe::ui::ImGuiDialog::ShowMessageBox(
+        imgui_drawer_.get(), "Title Launch Failed!",
+        needs_setup
+            ? "XNA titles need the Xbox 360 dashboard.\n\nRun File > XNA "
+              "Titles > Setup XNA to install it."
+            : "Failed to launch title.\n\nCheck nexia.log for technical "
+              "details.");
 
     emulator_->file_system()->Clear();
   } else {
@@ -3851,7 +3848,7 @@ constexpr const char* kXnaSetupDashboardFiles[] = {
 // The XNA Indie Player's title update - the package a console downloads the
 // first time it starts a 4.0 game. Its xna_titlelauncher.xexp patches the
 // dashboard's 3.2.1.0 launcher to 4.0 at load, and its Runtime\v4.0 is the
-// console runtime the hosted path loads. The catalogue files it under this
+// runtime that launcher loads. The catalogue files it under this
 // media id; the launcher itself carries 00000000, so it is asked for by name.
 constexpr uint32_t kXnaIndiePlayerTitleId = 0x584E07D2;
 constexpr const char* kXnaIndiePlayerMediaId = "BF467EB8";
@@ -3940,13 +3937,8 @@ std::string ReplaceDashboardFontsFromFlash(
                             name, xe::path_to_utf8(path.filename()));
     }
   }
-  // Only worth saying once there ARE flash assets to have missed it in. A user
-  // who has installed the system update and not a NAND dump yet gets the
-  // one line that tells them what to do, not three failures.
   if (!seen) {
-    return PlaceStandInFonts(dashboard) +
-           "Dashboard: no flash typefaces installed - install a NAND dump "
-           "through Install Content for the console's own fonts\n";
+    return PlaceStandInFonts(dashboard);
   }
   for (const char* name : kDashboardTypefaces) {
     if (!placed.count(name)) {
@@ -3999,10 +3991,8 @@ bool IsXContentPackageFile(const std::filesystem::path& path) {
 
 // The console's flash contents ride in the update as one more package:
 // su20076000_00000000, a PIRS installer for the dashboard's own title id.
-// xam.xex is only in there - as $flash_xam.xex, beside $flash_hud.xex,
-// $flash_signin.xex, the boot animation and the rest - so copying the package
-// as one file left the loader looking for xam.xex and $flash_xam.xex and
-// finding neither.
+// xam.xex is only in there, with hud.xex, signin.xex, the boot animation and
+// the rest.
 bool IsSystemUpdatePackage(const std::filesystem::path& path) {
   const auto header = vfs::XContentContainerDevice::ReadContainerHeader(path);
   return header && header->content_header.is_magic_valid() &&
@@ -4011,47 +4001,63 @@ bool IsSystemUpdatePackage(const std::filesystem::path& path) {
              kernel::kDashboardID;
 }
 
-size_t DropFlashPrefix(const std::filesystem::path& dashboard,
-                       bool replace_older) {
-  constexpr std::string_view kPrefix = "$flash_";
+bool KeepDashboardFile(const std::filesystem::path& current,
+                       const std::filesystem::path& candidate) {
+  std::error_code ec;
+  if (!std::filesystem::exists(current, ec)) {
+    return false;
+  }
+  const uint32_t version = kernel::xam::xui::XexFileVersion(current);
+  return version && version >= kernel::xam::xui::XexFileVersion(candidate);
+}
+
+void DropFlashPrefix(const std::filesystem::path& dashboard) {
   std::error_code ec;
   std::vector<std::filesystem::path> prefixed;
   for (const auto& file : std::filesystem::directory_iterator(
            dashboard,
            std::filesystem::directory_options::skip_permission_denied, ec)) {
-    if (xe::path_to_utf8(file.path().filename()).starts_with(kPrefix)) {
+    const std::string name = xe::path_to_utf8(file.path().filename());
+    if (kernel::xam::xui::PlainFlashName(name) != name) {
       prefixed.push_back(file.path());
     }
   }
-  size_t renamed = 0;
   for (const auto& path : prefixed) {
     const std::string name =
-        xe::path_to_utf8(path.filename()).substr(kPrefix.size());
-    if (name.empty()) {
-      continue;
-    }
+        kernel::xam::xui::PlainFlashName(xe::path_to_utf8(path.filename()));
     const auto target = dashboard / xe::to_path(name);
-    if (std::filesystem::exists(target, ec)) {
-      const uint32_t current = kernel::xam::xui::XexFileVersion(target);
-      if (!replace_older || !current ||
-          current >= kernel::xam::xui::XexFileVersion(path)) {
-        continue;
-      }
+    if (KeepDashboardFile(target, path)) {
+      continue;
     }
     std::filesystem::rename(path, target, ec);
     if (ec) {
-      XELOGW("Dashboard: could not rename {} to {}: {}",
+      XELOGE("Dashboard: could not rename {} to {}: {}",
              xe::path_to_utf8(path.filename()), name, ec.message());
       ec.clear();
-      continue;
     }
-    ++renamed;
   }
-  return renamed;
 }
 
-// Unpacks it into the Dashboard folder under the names it carries. Returns how
-// many files it held, 0 when it could not be opened.
+void PrepareDashboard() {
+  std::error_code ec;
+  const auto dashboard = xe::filesystem::GetDashboardFolder();
+  if (!std::filesystem::exists(dashboard / "dash.xex", ec) &&
+      !std::filesystem::exists(dashboard / "Xna_TitleLauncher.xex", ec)) {
+    return;
+  }
+  DropFlashPrefix(dashboard);
+  const std::string report =
+      PlaceStandInFonts(dashboard) +
+      kernel::xam::xui::InstallFromDashboardModules(
+          dashboard, kernel::xam::xui::DefaultAssetDirectory(), false)
+          .text;
+  if (!report.empty()) {
+    XELOGE("{}", report);
+  }
+}
+
+// Unpacks it into the Dashboard folder. Returns how many files it held, 0 when
+// it could not be opened.
 size_t ExtractSystemUpdatePackage(const std::filesystem::path& package,
                                   const std::filesystem::path& dashboard) {
   // Never registered with the file system; the device reads through the
@@ -4066,16 +4072,43 @@ size_t ExtractSystemUpdatePackage(const std::filesystem::path& package,
   if (!device || !device->Initialize()) {
     return 0;
   }
+  std::error_code ec;
+  const auto unpacked =
+      std::filesystem::temp_directory_path(ec) / "Nexia" / "flash_files";
+  std::filesystem::remove_all(unpacked, ec);
+  std::filesystem::create_directories(unpacked, ec);
+  if (ec) {
+    return 0;
+  }
   uint64_t progress = 0;
-  vfs::VirtualFileSystem::ExtractDeviceFiles(device.get(), dashboard, progress);
+  vfs::VirtualFileSystem::ExtractDeviceFiles(device.get(), unpacked, progress);
+
   size_t files = 0;
-  if (vfs::Entry* root = device->ResolvePath("/")) {
-    for (const auto& child : root->children()) {
-      if (!(child->attributes() & vfs::kFileAttributeDirectory)) {
-        ++files;
+  for (const auto& file : std::filesystem::recursive_directory_iterator(
+           unpacked, std::filesystem::directory_options::skip_permission_denied,
+           ec)) {
+    if (!file.is_regular_file(ec)) {
+      continue;
+    }
+    const auto folder =
+        dashboard / file.path().parent_path().lexically_relative(unpacked);
+    const auto target = folder / xe::to_path(kernel::xam::xui::PlainFlashName(
+                                     xe::path_to_utf8(file.path().filename())));
+    if (!KeepDashboardFile(target, file.path())) {
+      std::filesystem::create_directories(folder, ec);
+      std::filesystem::copy_file(
+          file.path(), target,
+          std::filesystem::copy_options::overwrite_existing, ec);
+      if (ec) {
+        XELOGE("Dashboard: could not write {}: {}", xe::path_to_utf8(target),
+               ec.message());
+        ec.clear();
+        continue;
       }
     }
+    ++files;
   }
+  std::filesystem::remove_all(unpacked, ec);
   return files;
 }
 
@@ -4125,11 +4158,7 @@ std::string CopyDashboardModules(
     }
     ++copied;
   }
-  if (const size_t renamed = DropFlashPrefix(dashboard, true)) {
-    flash_report += fmt::format(
-        "Dashboard: {} flash file(s) saved without the $flash_ prefix\n",
-        renamed);
-  }
+  DropFlashPrefix(dashboard);
   std::string report = fmt::format("Dashboard: {} file(s) -> {}\n", copied,
                                    xe::path_to_utf8(dashboard)) +
                        flash_report;
@@ -4175,6 +4204,10 @@ std::string InstallSystemUpdateTree(
   std::string report = CopyDashboardModules(staging, out_packages);
   const auto ui = kernel::xam::xui::InstallFromSystemUpdate(
       staging, kernel::xam::xui::DefaultAssetDirectory());
+  report += kernel::xam::xui::InstallFromDashboardModules(
+                xe::filesystem::GetDashboardFolder(),
+                kernel::xam::xui::DefaultAssetDirectory(), true)
+                .text;
   return report + "Avatar UI: " + ui.text;
 }
 
@@ -4256,9 +4289,6 @@ void InstallXnaIndiePlayerUpdate(XnaSetupState* state, Emulator* emulator) {
   state->AddReport(fmt::format(
       "XNA Indie Player update: TU {} installed and active", update.version));
 
-  // The console assemblies, out of the update just installed and into
-  // xna\console where the hosted path loads them.
-  kernel::xna::SyncConsoleRuntimeFromTitleUpdate();
   const auto runtime = kernel::xna::FindIndiePlayerRuntime();
   state->AddReport(runtime.empty()
                        ? "Console XNA runtime: FAILED - the update has no "
@@ -4269,35 +4299,7 @@ void InstallXnaIndiePlayerUpdate(XnaSetupState* state, Emulator* emulator) {
 
 void RunXnaSetup(std::shared_ptr<XnaSetupState> state, Emulator* emulator) {
   const std::filesystem::path content_root = emulator->content_root();
-  state->SetStage("Copying Nexia's XNA host files...");
-  std::string message;
-  if (kernel::xna::DeployXnaHostPayload(&message)) {
-    state->AddReport("XNA host files: ready (" + message + ")");
-  } else {
-    state->AddReport("XNA host files: FAILED - " + message);
-  }
-
-  state->SetStage("Checking the Microsoft XNA runtime...");
-  std::string missing;
-  if (kernel::xna::XnaRuntimeInstalled(&missing)) {
-    state->AddReport("Microsoft XNA runtime: already installed");
-  } else {
-    state->SetStage(
-        "Installing the Microsoft XNA runtime.\n"
-        "Windows asks for administrator permission, and a PowerShell\n"
-        "window shows the progress.");
-    std::string error;
-    const bool ran = kernel::xna::InstallXnaRuntime(&error);
-    if (kernel::xna::XnaRuntimeInstalled(&missing)) {
-      state->AddReport("Microsoft XNA runtime: installed");
-    } else if (!ran) {
-      state->AddReport("Microsoft XNA runtime: NOT installed - " + error);
-    } else {
-      state->AddReport("Microsoft XNA runtime: still missing " + missing +
-                       " (a Windows restart may be needed)");
-    }
-  }
-
+  state->SetStage("Checking what is installed...");
   std::error_code ec;
   const auto dashboard = xe::filesystem::GetDashboardFolder();
   // Unpacked, or kept as the package a fresh install leaves.
@@ -4305,7 +4307,7 @@ void RunXnaSetup(std::shared_ptr<XnaSetupState> state, Emulator* emulator) {
   const bool avatars_installed =
       std::filesystem::exists(catalog, ec) ||
       std::filesystem::is_regular_file(catalog.parent_path(), ec);
-  DropFlashPrefix(dashboard, false);
+  PrepareDashboard();
   bool dashboard_installed = true;
   for (const char* name : kXnaSetupDashboardFiles) {
     if (!std::filesystem::exists(dashboard / name, ec)) {
@@ -4359,7 +4361,7 @@ void RunXnaSetup(std::shared_ptr<XnaSetupState> state, Emulator* emulator) {
         InstallXnaSetupDashboard(state.get(), zip, directory / "extract");
       }
       if (!avatars_installed) {
-        state->AddReport("Avatar data: downloaded, installs when you press OK");
+        state->AddReport("Avatar data: downloaded, installs next");
         std::lock_guard<std::mutex> lock(state->mutex);
         state->package = zip;
       }
@@ -4382,10 +4384,11 @@ void RunXnaSetup(std::shared_ptr<XnaSetupState> state, Emulator* emulator) {
 class XnaSetupDialog final : public ui::ImGuiDialog {
  public:
   XnaSetupDialog(ui::ImGuiDrawer* imgui_drawer,
-                 std::shared_ptr<XnaSetupState> state,
+                 std::shared_ptr<XnaSetupState> state, bool automatic,
                  std::function<void(std::filesystem::path)> install)
       : ui::ImGuiDialog(imgui_drawer),
         state_(std::move(state)),
+        automatic_(automatic),
         install_(std::move(install)),
         window_id_(GetWindowId()) {}
 
@@ -4410,6 +4413,9 @@ class XnaSetupDialog final : public ui::ImGuiDialog {
       package = state_->package;
     }
     const bool finished = state_->finished.load();
+    if (GamepadCloseRequested()) {
+      open = false;
+    }
 
     if (!report.empty()) {
       ImGui::TextUnformatted(report.c_str());
@@ -4433,12 +4439,17 @@ class XnaSetupDialog final : public ui::ImGuiDialog {
 
     ImGui::Spacing();
     if (finished) {
-      if (ImGui::Button("OK") || !open) {
+      bool done = ImGui::Button("OK") || !open;
+      if (automatic_ && !handed_over_) {
+        done |= report.find("FAILED") == std::string::npos;
+      }
+      if ((automatic_ || done) && !handed_over_) {
+        handed_over_ = true;
+        install_(package);
+      }
+      if (done) {
         ImGui::End();
         Close();
-        if (!package.empty()) {
-          install_(package);
-        }
         return;
       }
     } else if (state_->cancel.load()) {
@@ -4451,6 +4462,8 @@ class XnaSetupDialog final : public ui::ImGuiDialog {
 
  private:
   std::shared_ptr<XnaSetupState> state_;
+  bool automatic_ = false;
+  bool handed_over_ = false;
   std::function<void(std::filesystem::path)> install_;
   uint64_t window_id_;
 };
@@ -4460,176 +4473,103 @@ class XnaSetupDialog final : public ui::ImGuiDialog {
 void EmulatorWindow::SetupXna() {
   std::string title = "Setup XNA";
   std::string body =
-      "Sets up this PC to run Xbox Live Indie Games (XNA titles) in Nexia.\n\n"
-      "Choosing Accept does four things:\n"
-      "  1. Copies Nexia's XNA host files out of Nexia360.exe into its xna\n"
-      "     folder.\n"
-      "  2. If anything is missing, runs Nexia's XNA runtime installer. It\n"
-      "     downloads these from Microsoft's own servers, checks that each is\n"
-      "     signed by Microsoft, and installs them:\n"
-      "       - .NET Framework 3.5 (a Windows feature)\n"
-      "       - .NET 9 Runtime (runs Nexia's XNA host)\n"
-      "       - XNA Framework 3.1 and XNA Framework 4.0 Refresh\n"
-      "       - DirectX End-User Runtimes (June 2010)\n"
-      "     Windows asks for administrator permission for this step, and a\n"
-      "     PowerShell window shows the progress.\n"
-      "  3. If the avatar data or the dashboard is not installed, downloads\n"
+      "Installs what Nexia needs to run Xbox Live Indie Games (XNA titles).\n\n"
+      "Choosing Accept does two things:\n"
+      "  1. If the avatar data or the dashboard is not installed, downloads\n"
       "     Microsoft's Xbox 360 system update 17559 from\n"
-      "     download.microsoft.com. It copies the dashboard (dash.xex and\n"
-      "     XenonSCLatin.xtt) into the Dashboard folder next to Nexia360.exe,\n"
-      "     and installs the avatar, dashboard and Kinect data packages. The\n"
-      "     system update itself is not installed.\n"
-      "  4. Downloads the XNA Indie Player title update (584E07D2) from the\n"
-      "     title update catalogue, installs it as that title's active\n"
-      "     update, and copies its XNA 4.0 runtime into the xna folder. It\n"
-      "     is what turns the dashboard's XNA launcher into 4.0.\n\n"
+      "     download.microsoft.com. It copies the dashboard into the\n"
+      "     Dashboard folder next to Nexia360.exe, and installs the avatar,\n"
+      "     dashboard and Kinect data packages.\n"
+      "  2. Downloads the XNA Indie Player title update (584E07D2) from the\n"
+      "     title update catalogue and makes it that title's active update.\n"
+      "     It is what turns the dashboard's XNA launcher into 4.0.\n\n"
+      "Nothing is installed in Windows itself.\n\n"
       "Choosing Cancel changes nothing.";
 
   auto* dialog = new kernel::xam::MessageBoxDialog(imgui_drawer(), title, body,
                                                    {"Accept", "Cancel"}, 1);
+  dialog->set_cancel_button(1);
   dialog->set_close_callback([this, dialog]() {
     if (dialog->chosen_button() != 0) {
       XELOGI("Setup XNA: declined");
       return;
     }
     XELOGI("Setup XNA: accepted");
-    app_context().CallInUIThread([this]() {
-      auto state = std::make_shared<XnaSetupState>();
-      state->SetStage("Starting...");
-      new XnaSetupDialog(
-          imgui_drawer(), state, [this](std::filesystem::path package) {
-            app_context().CallInUIThread(
-                [this, package]() { InstallContentPackages({package}); });
-          });
-      std::thread(RunXnaSetup, state, emulator_).detach();
-    });
+    app_context().CallInUIThreadDeferred([this]() { StartXnaSetup(nullptr); });
   });
 }
 
-void EmulatorWindow::ShowXnaDependencies() {
-  // To the log as well as the dialog: the list is long enough to run off
-  // the bottom of the window, and the log copy can be read afterwards.
-  kernel::xna::LogXnaDependencies();
-  new xe::ui::HostNotificationWindow(imgui_drawer(), "XNA Dependencies",
-                                     kernel::xna::DescribeXnaDependencies(), 0);
+void EmulatorWindow::StartXnaSetup(std::function<void()> on_finished) {
+  auto state = std::make_shared<XnaSetupState>();
+  state->SetStage("Starting...");
+  new XnaSetupDialog(
+      imgui_drawer(), state, on_finished != nullptr,
+      [this, on_finished](std::filesystem::path package) {
+        app_context().CallInUIThreadDeferred([this, on_finished, package]() {
+          ReloadDashboardUIAssets();
+          if (!package.empty()) {
+            InstallContentPackages({package}, "", on_finished);
+          } else if (on_finished) {
+            on_finished();
+          }
+        });
+      });
+  std::thread(RunXnaSetup, state, emulator_).detach();
 }
 
-void EmulatorWindow::FindXnaDependencies() {
-  std::string title = "Find XNA Dependencies";
+void EmulatorWindow::AskForInitialSetup() {
+  std::string title = "Welcome to Nexia";
   std::string body =
-      "Xbox Live Indie Games need the Xbox 360's own XNA runtime to run in\n"
-      "Nexia. This finds those files on your PC and packs them into one "
-      "zip.\n\n"
-      "It looks for:\n"
-      "  - the console XNA runtime: MXF.dlx, MXF.Graphics.dlx and the other\n"
-      "    MXF*.dlx files, plus mscorlib.dlx and the System*.dlx files\n"
-      "  - SDL2.dll and openal.dll\n"
-      "  - MonoGame.Framework.dll, if there is one\n\n"
-      "They usually come from the XNA Indie Player title update, or from the\n"
-      "xna folder of another Nexia install. Pick the folder that holds them;\n"
-      "every folder inside it is searched too.\n\n"
-      "The zip is saved as XNA_Dependencies.zip next to Nexia360.exe, and\n"
-      "that folder opens when it is done.";
+      "The Xbox 360 dashboard is not installed. Run the initial setup now?\n\n"
+      "It downloads the dashboard, the avatar data and the Indie Games\n"
+      "update, and finishes by itself. Nothing is installed in Windows.\n\n"
+      "If you choose No, you can still run it later with Setup XNA.";
 
   auto* dialog = new kernel::xam::MessageBoxDialog(imgui_drawer(), title, body,
-                                                   {"Find Files", "Cancel"}, 1);
+                                                   {"Yes", "No"}, 1);
+  dialog->set_cancel_button(1);
   dialog->set_close_callback([this, dialog]() {
-    if (dialog->chosen_button() != 0) {
-      return;
-    }
-    app_context().CallInUIThread([this]() { ScanXnaDependencies(); });
-  });
-}
-
-void EmulatorWindow::ScanXnaDependencies() {
-  auto folder_picker = xe::ui::FilePicker::Create();
-  folder_picker->set_mode(ui::FilePicker::Mode::kOpen);
-  folder_picker->set_type(ui::FilePicker::Type::kDirectory);
-  folder_picker->set_multi_selection(false);
-  folder_picker->set_title("Select the folder to search for XNA files");
-  if (!folder_picker->Show(window_.get())) {
-    return;
-  }
-  const auto folders = folder_picker->selected_files();
-  if (folders.empty()) {
-    return;
-  }
-  const auto source = folders[0];
-  const auto zip_path =
-      xe::filesystem::GetExecutableFolder() / "XNA_Dependencies.zip";
-
-  std::thread([this, source, zip_path]() {
-    std::string report;
-    const bool written =
-        kernel::xna::BuildXnaDependencyZip(source, zip_path, &report);
-    XELOGE("XNA dependency scan of {}:\n{}", xe::path_to_utf8(source), report);
-    app_context().CallInUIThread([this, written, report, zip_path]() {
-      new xe::ui::HostNotificationWindow(
-          imgui_drawer(),
-          written ? "XNA dependency package written"
-                  : "XNA dependency package not written",
-          report, 0);
-      if (written) {
-        std::thread(LaunchFileExplorer, zip_path.parent_path()).detach();
+    const bool accepted = dialog->chosen_button() == 0;
+    app_context().CallInUIThreadDeferred([this, accepted]() {
+      auto has_profile = [this]() {
+        return emulator_->kernel_state()
+                   ->xam_state()
+                   ->profile_manager()
+                   ->GetAccountCount() != 0;
+      };
+      if (!accepted) {
+        const auto dashboard = xe::filesystem::GetDashboardFolder();
+        std::error_code ec;
+        std::filesystem::create_directories(dashboard, ec);
+        if (ec) {
+          XELOGE("Initial setup: could not create {}: {}",
+                 xe::path_to_utf8(dashboard), ec.message());
+        }
+        if (has_profile()) {
+          SetHotkeysState(true);
+        } else {
+          new NoProfileDialog(imgui_drawer(), this);
+        }
+        return;
       }
+      StartXnaSetup([this, has_profile]() {
+        SetHotkeysState(true);
+        auto boot = [this]() {
+          if (!emulator_->is_title_open()) {
+            BootToDashboard();
+          }
+        };
+        if (has_profile()) {
+          boot();
+          return;
+        }
+        auto* create_profile =
+            new kernel::xam::ui::CreateProfileUI(imgui_drawer(), emulator_);
+        create_profile->set_close_callback(
+            [this, boot]() { app_context().CallInUIThreadDeferred(boot); });
+      });
     });
-  }).detach();
-}
-
-void EmulatorWindow::InstallXnaDependencyPackage() {
-  auto file_picker = xe::ui::FilePicker::Create();
-  file_picker->set_mode(ui::FilePicker::Mode::kOpen);
-  file_picker->set_type(ui::FilePicker::Type::kFile);
-  file_picker->set_multi_selection(false);
-  file_picker->set_title("Select an XNA dependency package");
-  file_picker->set_extensions({
-      {"Dependency Package (*.zip)", "*.zip"},
-      {"All Files (*.*)", "*.*"},
   });
-  if (!file_picker->Show(window_.get())) {
-    return;
-  }
-  const auto selected = file_picker->selected_files();
-  if (selected.empty()) {
-    return;
-  }
-
-  std::string message;
-  const bool installed =
-      kernel::xna::InstallXnaDependenciesFromArchive(selected[0], &message);
-  XELOGE("XNA dependency package {}:\n{}", xe::path_to_utf8(selected[0]),
-         message);
-  new xe::ui::HostNotificationWindow(
-      imgui_drawer(),
-      installed ? "XNA dependencies installed" : "XNA dependencies incomplete",
-      message, 0);
-}
-
-void EmulatorWindow::InstallXnaDependencies() {
-  auto file_picker = xe::ui::FilePicker::Create();
-  file_picker->set_mode(ui::FilePicker::Mode::kOpen);
-  // A folder, not a file: what is needed is MonoGame plus its native
-  // companions, which never live in one file.
-  file_picker->set_type(ui::FilePicker::Type::kDirectory);
-  file_picker->set_multi_selection(false);
-  file_picker->set_title("Select a folder containing MonoGame");
-  if (!file_picker->Show(window_.get())) {
-    return;
-  }
-  const auto selected = file_picker->selected_files();
-  if (selected.empty()) {
-    return;
-  }
-
-  std::string message;
-  const bool installed =
-      kernel::xna::InstallXnaDependenciesFrom(selected[0], &message);
-  XELOGE("XNA dependency install from {}:\n{}", xe::path_to_utf8(selected[0]),
-         message);
-  new xe::ui::HostNotificationWindow(
-      imgui_drawer(),
-      installed ? "XNA dependencies installed" : "XNA dependencies incomplete",
-      message, 0);
 }
 
 void EmulatorWindow::FillXnaTitlesMenu(xe::ui::MenuItem* xna_menu) {
@@ -4697,7 +4637,7 @@ const RecentTitleEntry* EmulatorWindow::FindRecentTitle(
 }
 
 size_t EmulatorWindow::HotkeyTitleCount() const {
-  const size_t count = recently_launched_titles_.size();
+  const size_t count = listed_titles_.size();
   if (cvars::recent_titles_entry_amount <= 0) {
     return count;
   }
@@ -4732,6 +4672,7 @@ void EmulatorWindow::LoadRecentlyLaunchedTitles() {
   // scrolls, so a cap only hid games. recent_titles_entry_amount now limits
   // the controller hotkey cycle alone (HotkeyTitleCount).
   recently_launched_titles_.clear();
+  listed_titles_.clear();
   for (const kernel::PlayedTitle& title : emulator()->played_db()->GetRecent(
            0, kernel::PlayedSort::kMostRecentlyPlayed)) {
     std::error_code ec;
@@ -4757,6 +4698,9 @@ void EmulatorWindow::LoadRecentlyLaunchedTitles() {
     recently_launched_titles_.push_back(
         {title.title_name, path, std::time_t(title.last_run_utc),
          title.title_id, title.media_id, title.icon});
+    if (kernel::IsListedGame(title.title_id, !title.title_name.empty())) {
+      listed_titles_.push_back(recently_launched_titles_.back());
+    }
   }
 }
 

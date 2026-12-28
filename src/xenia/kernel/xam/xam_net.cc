@@ -8,6 +8,7 @@
  */
 
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <random>
@@ -102,6 +103,68 @@ static void XNetUpdateConnectStatus(uint32_t peer_ip, uint32_t status) {
 // Host-order peer key matching the value titles pass to XNetGetConnectStatus.
 static inline uint32_t XNetPeerKey(const in_addr& addr) {
   return xe::byte_swap(static_cast<uint32_t>(addr.s_addr));
+}
+
+struct RelayAttempt {
+  uint64_t xuid = 0;
+  std::chrono::steady_clock::time_point since;
+  std::chrono::steady_clock::time_point last_send;
+  bool reported = false;
+};
+
+static constexpr std::chrono::seconds kRelayPeerTimeout{10};
+static constexpr std::chrono::seconds kRelayAttemptGap{5};
+static std::unordered_map<uint32_t, RelayAttempt> relay_attempts_;
+
+static void XNetNoteRelaySend(const xe::kernel::XSocket* socket,
+                              const in_addr& addr) {
+  uint64_t xuid = 0;
+  if (!socket->GetRelayDestination(static_cast<uint32_t>(addr.s_addr), &xuid)) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(xnet_connect_status_mutex_);
+  auto [it, added] = relay_attempts_.try_emplace(XNetPeerKey(addr));
+  RelayAttempt& attempt = it->second;
+  if (added || now - attempt.last_send >= kRelayAttemptGap) {
+    attempt.since = now;
+    attempt.reported = false;
+  }
+  attempt.xuid = xuid;
+  attempt.last_send = now;
+}
+
+static void XNetForgetRelayAttempt(uint32_t peer_ip) {
+  std::lock_guard<std::mutex> lock(xnet_connect_status_mutex_);
+  relay_attempts_.erase(peer_ip);
+}
+
+static bool XNetRelayPeerSilent(uint32_t peer_ip) {
+  if (!cvars::nexiahub_transport) {
+    return false;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(xnet_connect_status_mutex_);
+  const auto it = relay_attempts_.find(peer_ip);
+  if (it == relay_attempts_.end()) {
+    return false;
+  }
+  RelayAttempt& attempt = it->second;
+  if (now - attempt.since < kRelayPeerTimeout ||
+      now - attempt.last_send >= kRelayAttemptGap) {
+    return false;
+  }
+  auto* transport = xe::kernel::kernel_state()->GetXboxLiveAPI()->transport();
+  if (!transport->is_ready() ||
+      (attempt.xuid && transport->HeardSince(attempt.xuid, attempt.since))) {
+    return false;
+  }
+  if (!attempt.reported) {
+    attempt.reported = true;
+    XELOGE("Transport: no answer from {:016X}, reporting the connection lost",
+           attempt.xuid);
+  }
+  return true;
 }
 
 enum XNET_STARTUP {
@@ -669,6 +732,10 @@ dword_result_t NetDll_WSASendTo_entry(
   }
 #endif
 
+  if (to_ptr) {
+    XNetNoteRelaySend(socket.get(), to_ptr->address_ip);
+  }
+
   // Real async scatter/gather send (overlapped + completion routine), instead
   // of combining the buffers and falling back to a blocking SendTo.
   int result = socket->WSASendTo(
@@ -882,6 +949,8 @@ dword_result_t NetDll_XNetUnregisterInAddr_entry(dword_t caller, dword_t addr) {
 
   // return static_cast<uint32_t>(X_WSAError::X_WSAEINVAL);
 
+  XNetForgetRelayAttempt(addr.value());
+
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetUnregisterInAddr, kNetworking, kStub);
@@ -890,6 +959,10 @@ dword_result_t NetDll_XNetConnect_entry(dword_t caller, dword_t addr) {
   XELOGD("XNetConnect({:08X})", cvars::log_mask_ips ? 0 : addr.value());
   // PROBE: Hardline online.
   XELOGW("[net-probe] XNetConnect {:08X}", addr.value());
+
+  if (XNetRelayPeerSilent(addr.value())) {
+    XNetForgetRelayAttempt(addr.value());
+  }
 
   // Connection requested: mark the peer pending. XNetGetConnectStatus reports
   // CONNECTED once we actually receive traffic from it.
@@ -916,6 +989,10 @@ dword_result_t NetDll_XNetGetConnectStatus_entry(dword_t caller, dword_t addr) {
     if (it != xnet_connect_status_.end()) {
       status = it->second;
     }
+  }
+
+  if (status != STATUS_CONNECTED && XNetRelayPeerSilent(peer_ip)) {
+    status = STATUS_LOST;
   }
 
   XELOGD("XNetGetConnectStatus({:08X}) = {}", cvars::log_mask_ips ? 0 : peer_ip,
@@ -2542,6 +2619,10 @@ dword_result_t NetDll_sendto_entry(dword_t caller, dword_t socket_handle,
     return -1;
   }
 
+  if (to_ptr) {
+    XNetNoteRelaySend(socket.get(), to_ptr->address_ip);
+  }
+
   int ret = socket->SendTo(buf_ptr, buf_len, flags, to_ptr, to_len);
   if (ret < 0) {
     XThread::SetLastError(socket->GetLastWSAError());
@@ -2858,6 +2939,7 @@ void ResetXnetState() {
   {
     std::lock_guard<std::mutex> lock(xnet_connect_status_mutex_);
     xnet_connect_status_.clear();
+    relay_attempts_.clear();
   }
 }
 
