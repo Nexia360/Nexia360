@@ -67,7 +67,7 @@ jobs:
           fi
 
           if [ -n "$PREV_SHA" ]; then
-            COMMITS=$(git log --format='- %s (`%h`)' --abbrev=7 "${PREV_SHA}..$FULL_SHA" --)
+            COMMITS=$(git log --first-parent --format='- %s (`%h`)' --abbrev=7 "${PREV_SHA}..$FULL_SHA" --)
             COMPARE_URL="https://github.com/${REPO}/compare/${PREV_TAG}...$TAG_NAME"
           else
             COMMITS=$(git log --format='- %s (`%h`)' --abbrev=7 -1 "$FULL_SHA" --)
