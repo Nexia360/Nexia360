@@ -441,6 +441,10 @@ class EmulatorWindow {
   void InstallXnaPackage();
   void SetupXna();
   void StartXnaSetup(std::function<void()> on_finished);
+  void SetupXboxCompat();
+  void OfferXboxCompatSetup(const std::string& missing_file);
+  void StartXboxCompatDownload();
+  void ImportXboxCompatFiles();
   void AskForInitialSetup();
   void FillXnaTitlesMenu(xe::ui::MenuItem* xna_menu);
   std::filesystem::path GetXnaLibraryPath() const;

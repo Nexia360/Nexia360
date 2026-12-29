@@ -10,6 +10,8 @@
 #ifndef XENIA_KERNEL_XBOXKRNL_XBOXKRNL_THREADING_H_
 #define XENIA_KERNEL_XBOXKRNL_XBOXKRNL_THREADING_H_
 
+#include <functional>
+
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/xbox.h"
 
@@ -73,6 +75,42 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx);
 void xeRundownApcs(PPCContext* ctx);
 uint32_t xeKeGetCurrentProcessType(PPCContext* context);
 void xeKeSetCurrentProcessType(uint32_t type, PPCContext* context);
+
+void StartTitleDpcs(KernelState* kernel_state);
+void StopTitleDpcs();
+void ShutdownTitleDpcs();
+bool TitleDpcsRunning();
+void PostTitleWork(std::function<void(PPCContext*)> work);
+
+void EnterTitleDispatch(PPCContext* context);
+void LeaveTitleDispatch(PPCContext* context);
+
+class TitleCpuScope {
+ public:
+  explicit TitleCpuScope(uint32_t cpu);
+  ~TitleCpuScope();
+  TitleCpuScope(const TitleCpuScope&) = delete;
+  TitleCpuScope& operator=(const TitleCpuScope&) = delete;
+
+ private:
+  bool entered_ = false;
+};
+
+class TitleInterruptScope {
+ public:
+  TitleInterruptScope(PPCContext* context, uint32_t cpu);
+  ~TitleInterruptScope();
+  TitleInterruptScope(const TitleInterruptScope&) = delete;
+  TitleInterruptScope& operator=(const TitleInterruptScope&) = delete;
+
+ private:
+  PPCContext* context_;
+  bool entered_ = false;
+};
+
+void ResetInterruptedUserCode();
+void CaptureInterruptedUserCode();
+void DeliverInterruptedUserCode();
 
 enum CreateThreadFlags : uint32_t {
   ThreadInitiallySuspended = 0x00000001,

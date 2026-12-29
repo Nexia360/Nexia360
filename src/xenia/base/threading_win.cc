@@ -436,17 +436,19 @@ class Win32Timer : public Win32Handle<Timer> {
   bool SetOnceAt(WClock_::time_point due_time,
                  std::function<void()> opt_callback) override {
     DisarmRepeating();
-    std::lock_guard<std::mutex> lock(mutex_);
-    callback_ = std::move(opt_callback);
     LARGE_INTEGER due_time_li;
     due_time_li.QuadPart = WClock_::to_file_time(due_time);
-    auto completion_routine =
-        callback_ ? reinterpret_cast<PTIMERAPCROUTINE>(CompletionRoutine)
-                  : NULL;
-    return SetWaitableTimer(handle_, &due_time_li, 0, completion_routine, this,
-                            false)
-               ? true
-               : false;
+    if (!SetWaitableTimer(handle_, &due_time_li, 0, NULL, NULL, false)) {
+      return false;
+    }
+    if (opt_callback) {
+      auto wait_item = QueueTimerOnce(
+          [callback = std::move(opt_callback)](void*) { callback(); }, nullptr,
+          date::clock_cast<GClock_>(due_time));
+      std::lock_guard<std::mutex> lock(repeating_mutex_);
+      repeating_item_ = std::move(wait_item);
+    }
+    return true;
   }
 
   bool SetRepeatingAfter(
@@ -466,12 +468,8 @@ class Win32Timer : public Win32Handle<Timer> {
                       std::function<void()> opt_callback) override {
     DisarmRepeating();
 
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      callback_ = nullptr;
-      if (!CancelWaitableTimer(handle_)) {
-        return false;
-      }
+    if (!CancelWaitableTimer(handle_)) {
+      return false;
     }
 
     HANDLE handle = handle_;
@@ -494,9 +492,6 @@ class Win32Timer : public Win32Handle<Timer> {
 
   bool Cancel() override {
     DisarmRepeating();
-    // Reset the callback immediately so that any completions don't call it.
-    std::lock_guard<std::mutex> lock(mutex_);
-    callback_ = nullptr;
     return CancelWaitableTimer(handle_) ? true : false;
   }
 
@@ -513,19 +508,6 @@ class Win32Timer : public Win32Handle<Timer> {
     }
   }
 
-  static void CompletionRoutine(Win32Timer* timer, DWORD timer_low,
-                                DWORD timer_high) {
-    // As the callback may reset the timer, store local.
-    std::function<void()> callback;
-    {
-      std::lock_guard<std::mutex> lock(timer->mutex_);
-      callback = timer->callback_;
-    }
-    callback();
-  }
-
-  std::mutex mutex_;
-  std::function<void()> callback_;
   std::mutex repeating_mutex_;
   std::weak_ptr<TimerQueueWaitItem> repeating_item_;
 };

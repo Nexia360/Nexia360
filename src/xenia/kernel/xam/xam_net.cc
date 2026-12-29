@@ -7,13 +7,18 @@
  ******************************************************************************
  */
 
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstring>
 #include <mutex>
 #include <random>
+#include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 // clang-format off
 // We want to include platform.h first to define NOMINMAX to prevent window.h
@@ -26,6 +31,7 @@
 #include "xenia/base/math.h"
 #include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/util/net_utils.h"
 #include "xenia/kernel/util/network_adapter_manager.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -50,6 +56,7 @@
 #include <netinet/ip.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 DECLARE_bool(logging);
@@ -1324,6 +1331,295 @@ dword_result_t NetDll_XNetGetEthernetLinkStatus_entry(dword_t caller) {
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetGetEthernetLinkStatus, kNetworking,
                     kImplemented);
+
+namespace {
+
+#ifdef XE_PLATFORM_WIN32
+using lan_socket = SOCKET;
+constexpr lan_socket kNoLanSocket = INVALID_SOCKET;
+void CloseLanSocket(lan_socket socket) { ::closesocket(socket); }
+#else
+using lan_socket = int;
+constexpr lan_socket kNoLanSocket = -1;
+void CloseLanSocket(lan_socket socket) { ::close(socket); }
+#endif
+
+constexpr uint16_t kLanPort = 36060;
+constexpr uint32_t kMinFrame = 14;
+constexpr uint32_t kMaxFrame = 1514;
+constexpr uint32_t kMaxPendingFrames = 256;
+constexpr uint32_t kLanPollMs = 100;
+
+struct LanHeader {
+  char magic[4];
+  xe::be<uint32_t> version;
+  uint64_t sender;
+  xe::be<uint32_t> sequence;
+  xe::be<uint32_t> reserved;
+};
+static_assert_size(LanHeader, 0x18);
+constexpr char kLanMagic[4] = {'N', 'X', 'S', 'L'};
+constexpr uint32_t kLanVersion = 1;
+
+class EthernetLan {
+ public:
+  uint32_t Start(uint32_t owner, uint32_t receive, uint32_t context) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (owner_) {
+      return uint32_t(X_WSAError::X_WSAEALREADY);
+    }
+    if (!Open()) {
+      return uint32_t(X_WSAError::X_WSASYSNOTREADY);
+    }
+    if (!buffer_) {
+      buffer_ = kernel_memory()->SystemHeapAlloc(kMaxFrame);
+    }
+    if (!buffer_) {
+      Close();
+      return uint32_t(X_WSAError::X_WSAENOBUFS);
+    }
+    owner_ = owner;
+    receive_ = receive;
+    context_ = context;
+    pending_ = 0;
+    running_ = true;
+    thread_ = std::thread(&EthernetLan::ReceiveMain, this);
+    XELOGI("System Link: {} network adapter(s) on UDP port {}", senders_.size(),
+           kLanPort);
+    return 0;
+  }
+
+  uint32_t Stop(uint32_t owner) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!owner_ || owner_ != owner) {
+      return uint32_t(X_WSAError::X_WSASYSNOTREADY);
+    }
+    StopLocked();
+    return 0;
+  }
+
+  void StopAny() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (owner_) {
+      StopLocked();
+    }
+    buffer_ = 0;
+  }
+
+  uint32_t Send(std::span<const uint8_t> frame) {
+    if (frame.size() < kMinFrame || frame.size() > kMaxFrame) {
+      return uint32_t(X_WSAError::X_WSAEINVAL);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!owner_) {
+      return uint32_t(X_WSAError::X_WSASYSNOTREADY);
+    }
+    std::array<uint8_t, sizeof(LanHeader) + kMaxFrame> packet;
+    LanHeader header = {};
+    std::memcpy(header.magic, kLanMagic, sizeof(kLanMagic));
+    header.version = kLanVersion;
+    header.sender = sender_id_;
+    header.sequence = ++sequence_;
+    std::memcpy(packet.data(), &header, sizeof(header));
+    std::memcpy(packet.data() + sizeof(header), frame.data(), frame.size());
+    sockaddr_in to = {};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(kLanPort);
+    to.sin_addr.s_addr = INADDR_BROADCAST;
+    for (lan_socket sender : senders_) {
+      ::sendto(sender, reinterpret_cast<const char*>(packet.data()),
+               static_cast<int>(sizeof(header) + frame.size()), 0,
+               reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+    }
+    return 0;
+  }
+
+ private:
+  static lan_socket Bind(in_addr address, uint16_t port) {
+    lan_socket socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (socket == kNoLanSocket) {
+      return socket;
+    }
+    const int on = 1;
+    ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR,
+                 reinterpret_cast<const char*>(&on), sizeof(on));
+    ::setsockopt(socket, SOL_SOCKET, SO_BROADCAST,
+                 reinterpret_cast<const char*>(&on), sizeof(on));
+    sockaddr_in local = {};
+    local.sin_family = AF_INET;
+    local.sin_port = htons(port);
+    local.sin_addr = address;
+    if (::bind(socket, reinterpret_cast<const sockaddr*>(&local),
+               sizeof(local)) != 0) {
+      CloseLanSocket(socket);
+      return kNoLanSocket;
+    }
+    return socket;
+  }
+
+  bool Open() {
+#ifdef XE_PLATFORM_WIN32
+    WSADATA data;
+    if (::WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+      return false;
+    }
+#endif
+    std::random_device random;
+    sender_id_ = uint64_t(random()) << 32 | random();
+    in_addr any = {};
+    any.s_addr = INADDR_ANY;
+    receiver_ = Bind(any, kLanPort);
+    if (receiver_ != kNoLanSocket) {
+      auto* adapters = kernel_state()->emulator()->GetNetworkAdapterManager();
+      if (adapters) {
+        for (const auto& adapter : adapters->GetAdapters()) {
+          if (!adapter.address.sin_addr.s_addr) {
+            continue;
+          }
+          const lan_socket sender = Bind(adapter.address.sin_addr, 0);
+          if (sender != kNoLanSocket) {
+            senders_.push_back(sender);
+          }
+        }
+      }
+    }
+    if (receiver_ == kNoLanSocket || senders_.empty()) {
+      XELOGE("System Link: could not open UDP port {}", kLanPort);
+      Close();
+      return false;
+    }
+    return true;
+  }
+
+  void Close() {
+    if (receiver_ != kNoLanSocket) {
+      CloseLanSocket(receiver_);
+      receiver_ = kNoLanSocket;
+    }
+    for (lan_socket sender : senders_) {
+      CloseLanSocket(sender);
+    }
+    senders_.clear();
+#ifdef XE_PLATFORM_WIN32
+    ::WSACleanup();
+#endif
+  }
+
+  void StopLocked() {
+    running_ = false;
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+    ++generation_;
+    owner_ = 0;
+    Close();
+  }
+
+  void ReceiveMain() {
+    constexpr size_t kMaxSenders = 64;
+    std::array<uint8_t, sizeof(LanHeader) + kMaxFrame + 1> packet;
+    std::unordered_map<uint64_t, uint32_t> last_sequences;
+    while (running_) {
+      fd_set readable;
+      FD_ZERO(&readable);
+      FD_SET(receiver_, &readable);
+      timeval timeout = {0, int(kLanPollMs * 1000)};
+      if (::select(static_cast<int>(receiver_) + 1, &readable, nullptr, nullptr,
+                   &timeout) <= 0) {
+        continue;
+      }
+      const int size = static_cast<int>(
+          ::recvfrom(receiver_, reinterpret_cast<char*>(packet.data()),
+                     static_cast<int>(packet.size()), 0, nullptr, nullptr));
+      if (size < int(sizeof(LanHeader) + kMinFrame) ||
+          size > int(sizeof(LanHeader) + kMaxFrame)) {
+        continue;
+      }
+      LanHeader header;
+      std::memcpy(&header, packet.data(), sizeof(header));
+      if (std::memcmp(header.magic, kLanMagic, sizeof(kLanMagic)) != 0 ||
+          header.version != kLanVersion || header.sender == sender_id_ ||
+          pending_ >= kMaxPendingFrames) {
+        continue;
+      }
+      const uint32_t sequence = header.sequence;
+      const auto last = last_sequences.find(header.sender);
+      if (last != last_sequences.end() &&
+          static_cast<int32_t>(sequence - last->second) <= 0) {
+        continue;
+      }
+      if (last == last_sequences.end() &&
+          last_sequences.size() >= kMaxSenders) {
+        last_sequences.clear();
+      }
+      last_sequences[header.sender] = sequence;
+      Deliver({packet.begin() + sizeof(header), packet.begin() + size});
+    }
+  }
+
+  void Deliver(std::vector<uint8_t> frame) {
+    ++pending_;
+    xboxkrnl::PostTitleWork([this, generation = generation_.load(),
+                             frame = std::move(frame)](PPCContext* context) {
+      if (generation != generation_) {
+        return;
+      }
+      --pending_;
+      std::memcpy(kernel_memory()->TranslateVirtual(buffer_), frame.data(),
+                  frame.size());
+      uint64_t args[] = {context_, buffer_, frame.size()};
+      kernel_state()->processor()->Execute(context->thread_state, receive_,
+                                           args, xe::countof(args));
+    });
+  }
+
+  std::mutex mutex_;
+  std::thread thread_;
+  std::atomic<bool> running_{false};
+  std::atomic<uint32_t> generation_{0};
+  std::atomic<uint32_t> pending_{0};
+  lan_socket receiver_ = kNoLanSocket;
+  std::vector<lan_socket> senders_;
+  uint64_t sender_id_ = 0;
+  uint32_t sequence_ = 0;
+  uint32_t owner_ = 0;
+  uint32_t receive_ = 0;
+  uint32_t context_ = 0;
+  uint32_t buffer_ = 0;
+};
+
+EthernetLan& GetEthernetLan() {
+  static EthernetLan* lan = new EthernetLan();
+  return *lan;
+}
+
+}  // namespace
+
+void StopEthernetLan() { GetEthernetLan().StopAny(); }
+
+dword_result_t NetDll_XnpEthernetInterceptSetCallbacks_entry(
+    dword_t caller, dword_t send_filter, dword_t receive, dword_t context,
+    dword_t flags) {
+  if (!receive) {
+    return GetEthernetLan().Stop(caller);
+  }
+  if (kernel_state()->title_id() != kXefuID) {
+    return uint32_t(X_WSAError::X_WSASYSNOTREADY);
+  }
+  return GetEthernetLan().Start(caller, receive, context);
+}
+DECLARE_XAM_EXPORT1(NetDll_XnpEthernetInterceptSetCallbacks, kNetworking,
+                    kImplemented);
+
+dword_result_t NetDll_XnpEthernetInterceptXmit_entry(dword_t caller,
+                                                     lpvoid_t frame,
+                                                     dword_t length) {
+  if (!frame) {
+    return uint32_t(X_WSAError::X_WSAEINVAL);
+  }
+  return GetEthernetLan().Send({frame.as<const uint8_t*>(), length.value()});
+}
+DECLARE_XAM_EXPORT1(NetDll_XnpEthernetInterceptXmit, kNetworking, kImplemented);
 
 dword_result_t NetDll_XNetDnsLookup_entry(dword_t caller, lpstring_t host,
                                           dword_t event_handle,

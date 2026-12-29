@@ -10,6 +10,7 @@
 #ifndef XENIA_KERNEL_XTIMER_H_
 #define XENIA_KERNEL_XTIMER_H_
 
+#include <functional>
 #include <mutex>
 
 #include "xenia/base/threading.h"
@@ -29,9 +30,12 @@ class XTimer : public XObject {
   ~XTimer() override;
 
   void Initialize(uint32_t timer_type);
+  void InitializeNative(void* native_ptr, const X_DISPATCH_HEADER* header);
 
   X_STATUS SetTimer(int64_t due_time, uint32_t period_ms, uint32_t routine,
                     uint32_t routine_arg, bool resume);
+  X_STATUS SetTimer(int64_t due_time, uint32_t period_ms,
+                    std::function<void()> expired);
   X_STATUS Cancel();
 
  protected:

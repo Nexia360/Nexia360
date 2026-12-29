@@ -54,13 +54,21 @@ Value* AddWithCarryDidCarry(PPCHIRBuilder& f, Value* v1, Value* v2, Value* v3) {
 // Signed overflow of r = v1 + v2 (+ carry): the result sign differs from the
 // sign of both addends. Holds for the carry-in forms too.
 Value* AddDidOverflow(PPCHIRBuilder& f, Value* v1, Value* v2, Value* r) {
-  return f.Truncate(f.Shr(f.And(f.Xor(v1, r), f.Xor(v2, r)), 63), INT8_TYPE);
+  Value* sign = f.And(f.Xor(v1, r), f.Xor(v2, r));
+  if (f.dynamic_code()) {
+    sign = f.SignExtend(f.Truncate(sign, INT32_TYPE), INT64_TYPE);
+  }
+  return f.Truncate(f.Shr(sign, 63), INT8_TYPE);
 }
 
 // Signed overflow of r = v1 - v2: the operands differ in sign and the result
 // sign differs from the minuend.
 Value* SubDidOverflow(PPCHIRBuilder& f, Value* v1, Value* v2, Value* r) {
-  return f.Truncate(f.Shr(f.And(f.Xor(v1, v2), f.Xor(v1, r)), 63), INT8_TYPE);
+  Value* sign = f.And(f.Xor(v1, v2), f.Xor(v1, r));
+  if (f.dynamic_code()) {
+    sign = f.SignExtend(f.Truncate(sign, INT32_TYPE), INT64_TYPE);
+  }
+  return f.Truncate(f.Shr(sign, 63), INT8_TYPE);
 }
 
 // A 64-bit value that does not survive a round trip through 32 bits signed did
@@ -416,8 +424,13 @@ int InstrEmit_negx(PPCHIRBuilder& f, const InstrData& i) {
   f.StoreGPR(i.XO.RT, v);
   if (i.XO.OE) {
     // The most negative value is the only one whose negation does not fit.
-    f.StoreOVSO(f.CompareEQ(
-        ra, f.LoadConstantInt64(std::numeric_limits<int64_t>::min())));
+    f.StoreOVSO(
+        f.dynamic_code()
+            ? f.CompareEQ(
+                  f.Truncate(ra, INT32_TYPE),
+                  f.LoadConstantInt32(std::numeric_limits<int32_t>::min()))
+            : f.CompareEQ(ra, f.LoadConstantInt64(
+                                  std::numeric_limits<int64_t>::min())));
   }
   if (i.XO.Rc) {
     f.UpdateCR(0, v);

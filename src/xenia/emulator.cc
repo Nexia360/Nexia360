@@ -7,9 +7,13 @@
  ******************************************************************************
  */
 
+#include <array>
 #include <cctype>
 #include <chrono>
+#include <cstring>
+#include <fstream>
 #include <ranges>
+#include <utility>
 
 #include "xenia/emulator.h"
 
@@ -57,6 +61,7 @@
 #include "xenia/kernel/xam/xdbf/spa_info.h"
 #include "xenia/kernel/xbdm/xbdm_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
+#include "xenia/kernel/xna/xna_avatar_format.h"
 #include "xenia/kernel/xna/xna_launcher.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
@@ -74,6 +79,8 @@
 #include "xenia/vfs/devices/xcontent_container_device.h"
 #include "xenia/vfs/file.h"
 #include "xenia/vfs/virtual_file_system.h"
+#include "xenia/xbe_info.h"
+#include "xenia/xefu_table.h"
 
 #if XE_ARCH_AMD64
 #include "xenia/cpu/backend/x64/x64_backend.h"
@@ -97,6 +104,17 @@ DEFINE_bool(allow_game_relative_writes, false,
             "relative to game://. Used for "
             "generating test data to compare with original hardware. ",
             "General");
+
+DEFINE_path(xefu_path, "",
+            "Folder with the original Xbox compatibility files (the xefu*.xex "
+            "and xefutitle*.xex files). Empty uses the xefu folder next to "
+            "Nexia's other data.",
+            "Storage");
+
+DEFINE_string(xefu_build, "",
+              "Compatibility build that runs original Xbox games, such as "
+              "xefu5.xex. Empty picks the build each game was tested with.",
+              "General");
 
 DECLARE_bool(allow_plugins);
 
@@ -597,6 +615,10 @@ void Emulator::RecordTitleLaunch(const std::filesystem::path& launched_path) {
     path = xna_guest_package_;
     xna_guest_package_.clear();
   }
+  if (title_id_.value() == kernel::kXefuID && !xbox_original_path_.empty()) {
+    path = xbox_original_path_;
+    xbox_original_path_.clear();
+  }
 
   kernel::PlayedTitle title;
   title.title_id = title_id_.value();
@@ -607,6 +629,13 @@ void Emulator::RecordTitleLaunch(const std::filesystem::path& launched_path) {
   title.is_xna = kernel::xna::IsXnaPackage(path, &xna_info);
   title.content_type =
       uint32_t(title.is_xna ? XContentType::kXNA : XContentType::kXbox360Title);
+  if (RunsXboxOriginal()) {
+    title.title_id = xbox_original_title_id_;
+    title.media_id.clear();
+    title.title_name = xbox_original_name_;
+    title.content_type = uint32_t(XContentType::kXboxTitle);
+    title.icon = xbox_original_icon_;
+  }
   // A container states both outright. The CATEGORY is what the dashboard
   // splits My Games from My Apps on - an Xbox 360 title with a non-zero
   // category is an app - and nothing else on this side knows it. A bare .xex
@@ -685,7 +714,9 @@ void Emulator::RecordTitleLaunch(const std::filesystem::path& launched_path) {
     }
     xna_game_icon_ = icon;
   }
-  if (icon.empty() && game_info_database_) {
+  if (RunsXboxOriginal()) {
+    icon = xbox_original_icon_;
+  } else if (icon.empty() && game_info_database_) {
     icon = game_info_database_->GetIcon();
   }
   if (!icon.empty()) {
@@ -893,12 +924,14 @@ X_STATUS Emulator::LaunchPath(const std::filesystem::path& path) {
       return mount_result ? mount_result : LaunchStfsContainer(path);
     } break;
     case FileSignatureType::XISO: {
+      if (IsXboxOriginalDisc(path)) {
+        return LaunchXboxOriginal(path, "default.xbe");
+      }
       mount_result = MountPath(path, "\\Device\\Cdrom0");
       return mount_result ? mount_result : LaunchDiscImage(path);
     } break;
     case FileSignatureType::XBE: {
-      XELOGE("OG Xbox games are not supported");
-      return X_STATUS_NOT_SUPPORTED;
+      return LaunchXboxOriginal(path, xe::path_to_utf8(path.filename()));
     } break;
     case FileSignatureType::ZAR: {
       mount_result = MountPath(path, "\\Device\\Cdrom0");
@@ -917,6 +950,192 @@ X_STATUS Emulator::LaunchPath(const std::filesystem::path& path) {
       return X_STATUS_NOT_SUPPORTED;
     } break;
   }
+}
+
+std::unique_ptr<vfs::Device> Emulator::OpenXboxOriginal(
+    const std::filesystem::path& path) {
+  std::unique_ptr<vfs::Device> device;
+  if (GetFileSignature(path) == FileSignatureType::XBE) {
+    device = std::make_unique<vfs::HostPathDevice>("\\Device\\Cdrom0",
+                                                   path.parent_path(), true);
+  } else {
+    device = std::make_unique<vfs::DiscImageDevice>("\\Device\\Cdrom0", path);
+  }
+  return device->Initialize() ? std::move(device) : nullptr;
+}
+
+std::filesystem::path Emulator::XefuFolder() const {
+  return cvars::xefu_path.empty() ? storage_root_ / "xefu" : cvars::xefu_path;
+}
+
+std::string Emulator::TakeMissingXefuFile() {
+  return std::exchange(missing_xefu_file_, {});
+}
+
+bool Emulator::RunsXboxOriginal() const {
+  return title_id_.has_value() && title_id_.value() == kernel::kXefuID &&
+         xbox_original_title_id_;
+}
+
+bool Emulator::IsXboxOriginalDisc(const std::filesystem::path& path) {
+  vfs::DiscImageDevice disc("", path);
+  return disc.Initialize() && disc.ResolvePath("default.xbe") &&
+         !disc.ResolvePath("default.xex");
+}
+
+static std::optional<XbeInfo> ReadDiscXbeInfo(vfs::Device* device,
+                                              std::string_view name) {
+  vfs::Entry* entry = device->ResolvePath(name);
+  vfs::File* file = nullptr;
+  if (!entry ||
+      entry->Open(vfs::FileAccess::kFileReadData, &file) != X_STATUS_SUCCESS ||
+      !file) {
+    return std::nullopt;
+  }
+  auto info = ReadXbeInfo([file](size_t offset, std::span<uint8_t> buffer) {
+    size_t read = 0;
+    return XSUCCEEDED(file->ReadSync(buffer, offset, &read)) &&
+           read == buffer.size();
+  });
+  file->Destroy();
+  return info;
+}
+
+std::filesystem::path Emulator::XboxOriginalDriveFolder() const {
+  const std::filesystem::path root = storage_root_ / "xbox";
+  auto* xam_state = kernel_state_->xam_state();
+  for (uint32_t i = 0; xam_state && i < XUserMaxUserCount; ++i) {
+    if (const auto* profile = xam_state->GetUserProfile(i)) {
+      return root / fmt::format("{:016X}", profile->xuid());
+    }
+  }
+  return root / "shared";
+}
+
+X_STATUS Emulator::LaunchXboxOriginal(const std::filesystem::path& path,
+                                      std::string_view xbe_name) {
+  missing_xefu_file_.clear();
+  auto disc = OpenXboxOriginal(path);
+  if (!disc) {
+    XELOGE("Original Xbox: could not open the game");
+    return X_STATUS_NO_SUCH_FILE;
+  }
+  auto info = ReadDiscXbeInfo(disc.get(), xbe_name);
+  if (!info || !info->title_id) {
+    XELOGE("Original Xbox: {} has no readable title ID", xbe_name);
+    return X_STATUS_INVALID_IMAGE_FORMAT;
+  }
+  const uint32_t game_id = info->title_id;
+
+  const XefuBuild build = FindXefuBuild(game_id);
+  std::string build_file(XefuBuildFile(build));
+  const std::filesystem::path xefu_folder = XefuFolder();
+  std::error_code ec;
+  std::string forced_file;
+  if (!cvars::xefu_build.empty()) {
+    forced_file = xe::utf8::lower_ascii(cvars::xefu_build);
+    if (!forced_file.ends_with(".xex")) {
+      forced_file += ".xex";
+    }
+    if (!forced_file.starts_with("xefu") ||
+        !std::filesystem::is_regular_file(xefu_folder / forced_file, ec)) {
+      XELOGE("Original Xbox: xefu_build '{}' isn't installed, ignoring it",
+             cvars::xefu_build);
+      forced_file.clear();
+    }
+  }
+  if (!forced_file.empty()) {
+    build_file = forced_file;
+  } else if (build_file.empty()) {
+    build_file = XefuBuildFile(XefuBuild::kXefu7);
+    XELOGE("Original Xbox: {:08X} is not in the compatibility list, trying {}",
+           game_id, build_file);
+  }
+  if (build == XefuBuild::kXefu && forced_file.empty() &&
+      !std::filesystem::is_regular_file(xefu_folder / build_file, ec)) {
+    build_file = XefuBuildFile(XefuBuild::kXefu1_1);
+  }
+  const std::filesystem::path launcher = xefu_folder / build_file;
+  if (!std::filesystem::is_regular_file(launcher, ec)) {
+    std::filesystem::create_directories(xefu_folder, ec);
+    XELOGE("Original Xbox: {:08X} needs {} in {}", game_id, build_file,
+           xe::path_to_utf8(xefu_folder));
+    missing_xefu_file_ = build_file;
+    return X_STATUS_NOT_FOUND;
+  }
+  const std::filesystem::path config_file = xefu_folder / "config.bin";
+  if (!std::filesystem::exists(config_file, ec)) {
+    constexpr uintmax_t kConfigSize = 0x4000;
+    std::ofstream(config_file, std::ios::binary).flush();
+    std::filesystem::resize_file(config_file, kConfigSize, ec);
+    if (ec) {
+      XELOGE("Original Xbox: could not create {}: {}",
+             xe::path_to_utf8(config_file), ec.message());
+    }
+  }
+
+  constexpr size_t kLaunchDataSize = 0x3FC;
+  constexpr size_t kLaunchDataPath = 0x1FC;
+  constexpr uint32_t kLaunchedByXbox = 1;
+  const std::string xbe_path = fmt::format("\\Device\\Cdrom0\\{}", xbe_name);
+  if (xbe_path.size() >= kLaunchDataSize - kLaunchDataPath) {
+    XELOGE("Original Xbox: the file name {} is too long", xbe_name);
+    return X_STATUS_INVALID_PARAMETER;
+  }
+
+  auto xam = kernel_state_->GetKernelModule<kernel::xam::XamModule>("xam.xex");
+  if (!xam) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+
+  X_STATUS result = MountPath(launcher, "\\Device\\Harddisk0\\Partition1");
+  if (XFAILED(result)) {
+    return result;
+  }
+
+  const auto mount = [this](std::unique_ptr<vfs::Device> device) {
+    const std::string mount_path(device->mount_path());
+    file_system_->UnregisterDevice(mount_path);
+    return file_system_->RegisterDevice(std::move(device));
+  };
+  const auto mount_folder = [&mount](std::string_view mount_path,
+                                     const std::filesystem::path& folder) {
+    std::error_code folder_error;
+    std::filesystem::create_directories(folder, folder_error);
+    auto device =
+        std::make_unique<vfs::HostPathDevice>(mount_path, folder, false);
+    return device->Initialize() && mount(std::move(device));
+  };
+  if (!mount_folder("\\Device\\Harddisk0\\SystemPartition\\Compatibility",
+                    xefu_folder) ||
+      !mount_folder("\\Device\\Harddisk0\\Partition1\\Compatibility",
+                    XboxOriginalDriveFolder()) ||
+      !mount(std::move(disc))) {
+    XELOGE("Original Xbox: could not mount the compatibility folders");
+    return X_STATUS_NO_SUCH_FILE;
+  }
+  file_system_->UnregisterSymbolicLink(kDefaultPartitionSymbolicLink);
+  file_system_->RegisterSymbolicLink(kDefaultPartitionSymbolicLink,
+                                     "\\Device\\Cdrom0");
+
+  auto& loader_data = xam->loader_data();
+  loader_data.launch_data.assign(kLaunchDataSize, 0);
+  loader_data.launch_data_set_by_title = false;
+  xe::store_and_swap<uint32_t>(loader_data.launch_data.data(), kLaunchedByXbox);
+  std::memcpy(loader_data.launch_data.data() + kLaunchDataPath, xbe_path.data(),
+              xbe_path.size());
+
+  xbox_original_path_ = path;
+  xbox_original_title_id_ = game_id;
+  xbox_original_name_ = xe::to_utf8(info->title_name);
+  xbox_original_icon_.clear();
+  if (!info->image_rgba.empty()) {
+    xbox_original_icon_ = kernel::xna::avatar::EncodePng(
+        info->image_width, info->image_height, info->image_rgba);
+  }
+  XELOGI("Original Xbox: {:08X} '{}' runs in {}", game_id, xbox_original_name_,
+         build_file);
+  return LaunchXexFile(launcher);
 }
 
 X_STATUS Emulator::LaunchXexFile(const std::filesystem::path& path) {
@@ -2704,7 +2923,9 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
 
   // Try and load the resource database (xex only).
   if (module->title_id()) {
-    auto title_id = fmt::format("{:08X}", module->title_id());
+    auto title_id =
+        fmt::format("{:08X}", RunsXboxOriginal() ? xbox_original_title_id_
+                                                 : module->title_id());
 
     // Load the per-game configuration file and make sure updates are handled
     // by the callbacks.
@@ -2865,6 +3086,13 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
       }
     }
   }
+  if (RunsXboxOriginal()) {
+    title_name_ = xbox_original_name_;
+    if (!xbox_original_icon_.empty()) {
+      display_window_->SetIcon(xbox_original_icon_.data(),
+                               xbox_original_icon_.size());
+    }
+  }
 
   // Initialize shader storage asynchronously - pipeline compilation happens in
   // background while the game goes through its normal startup (loading screens,
@@ -2874,7 +3102,8 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   if (graphics_system_) {
     on_shader_storage_initialization(true);
     graphics_system_->InitializeShaderStorage(
-        cache_root_, title_id_.value(), false,
+        cache_root_,
+        RunsXboxOriginal() ? xbox_original_title_id_ : title_id_.value(), false,
         [this]() { on_shader_storage_initialization(false); });
   }
 

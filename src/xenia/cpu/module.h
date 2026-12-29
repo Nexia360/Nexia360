@@ -43,6 +43,8 @@ class Module {
   // another address.
   virtual const uint8_t* TranslateCode(uint32_t address) const;
 
+  virtual bool EndsBeforeCallReturn(uint32_t address) { return false; }
+
   Symbol* LookupSymbol(uint32_t address, bool wait = true);
   virtual Symbol::Status DeclareFunction(uint32_t address,
                                          Function** out_function);

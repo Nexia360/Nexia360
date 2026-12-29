@@ -9,10 +9,16 @@
 
 #include "xenia/app/emulator_window.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <set>
+#include <thread>
 
+#include "third_party/crypto/TinySHA1.hpp"
 #include "third_party/imgui/imgui.h"
 #include "third_party/stb/stb_image_write.h"
 #if defined(__clang__)
@@ -20,6 +26,7 @@
 #pragma clang diagnostic ignored "-Wabsolute-value"
 #endif
 #include "third_party/tomlplusplus/toml.hpp"
+#include "third_party/zarchive/src/sha_256.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
@@ -47,6 +54,7 @@
 #include "xenia/base/utf8.h"
 #include "xenia/config.h"
 #include "xenia/cpu/processor.h"
+#include "xenia/cpu/xex_module.h"
 #include "xenia/emulator.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
@@ -1103,6 +1111,9 @@ bool EmulatorWindow::Initialize() {
     xna_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
     FillXnaTitlesMenu(xna_menu.get());
     file_menu->AddChild(std::move(xna_menu));
+    file_menu->AddChild(
+        MenuItem::Create(MenuItem::Type::kString, "Xbox &Compat Setup...",
+                         std::bind(&EmulatorWindow::SetupXboxCompat, this)));
     file_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
     file_menu->AddChild(
         MenuItem::Create(MenuItem::Type::kString, "E&xit Title", "",
@@ -1710,10 +1721,10 @@ void EmulatorWindow::FileOpen() {
   file_picker->set_multi_selection(false);
   file_picker->set_title("Select Content Package");
   file_picker->set_extensions({
-      {"Supported Files", "*.iso;*.xex;*.zar;*.*"},
-      {"Disc Image (*.iso)", "*.iso"},
+      {"Supported Files", "*.iso;*.xiso;*.xex;*.xbe;*.zar;*.*"},
+      {"Disc Image (*.iso, *.xiso)", "*.iso;*.xiso"},
       {"Disc Archive (*.zar)", "*.zar"},
-      {"Xbox Executable (*.xex)", "*.xex"},
+      {"Xbox Executable (*.xex, *.xbe)", "*.xex;*.xbe"},
       //{"Content Package (*.xcp)", "*.xcp" },
       {"All Files (*.*)", "*.*"},
   });
@@ -3576,11 +3587,26 @@ std::string EmulatorWindow::CanonicalizeFileExtension(
 
 xe::X_STATUS EmulatorWindow::RunTitle(
     const std::filesystem::path& path_to_file) {
+  std::error_code ec = {};
+  if (std::filesystem::exists(path_to_file, ec)) {
+    const auto signature = emulator_->GetFileSignature(path_to_file);
+    if ((signature == Emulator::FileSignatureType::Unknown ||
+         signature == Emulator::FileSignatureType::EXE) &&
+        !kernel::xna::IsXnaPackage(path_to_file, nullptr)) {
+      XELOGE("Not a game Nexia can open: {}", xe::path_to_utf8(path_to_file));
+      xe::ui::ImGuiDialog::ShowMessageBox(
+          imgui_drawer_.get(), "Title Launch Failed!",
+          fmt::format("{} isn't a game Nexia can open.\n\nIf it's a .zip, .7z "
+                      "or .rar file, extract it first.",
+                      xe::path_to_utf8(path_to_file.filename())));
+      return X_STATUS_NOT_SUPPORTED;
+    }
+  }
+
   // Whatever is starting now takes precedence over a boot animation still
   // counting down to the dashboard.
   CancelPendingDashboard();
 
-  std::error_code ec = {};
   bool titleExists = std::filesystem::exists(path_to_file, ec);
 
   if (path_to_file.empty() || !titleExists) {
@@ -3677,13 +3703,18 @@ xe::X_STATUS EmulatorWindow::RunTitle(
         result == X_STATUS_NOT_FOUND &&
         kernel::xna::IsXnaPackage(abs_path, nullptr) &&
         !std::filesystem::exists(DashboardFile("Xna_TitleLauncher.xex"), ec);
-    xe::ui::ImGuiDialog::ShowMessageBox(
-        imgui_drawer_.get(), "Title Launch Failed!",
-        needs_setup
-            ? "XNA titles need the Xbox 360 dashboard.\n\nRun File > XNA "
-              "Titles > Setup XNA to install it."
-            : "Failed to launch title.\n\nCheck nexia.log for technical "
-              "details.");
+    const std::string missing_xefu_file = emulator_->TakeMissingXefuFile();
+    if (!missing_xefu_file.empty()) {
+      OfferXboxCompatSetup(missing_xefu_file);
+    } else {
+      xe::ui::ImGuiDialog::ShowMessageBox(
+          imgui_drawer_.get(), "Title Launch Failed!",
+          needs_setup
+              ? "XNA titles need the Xbox 360 dashboard.\n\nRun File > XNA "
+                "Titles > Setup XNA to install it."
+              : "Failed to launch title.\n\nCheck nexia.log for technical "
+                "details.");
+    }
 
     emulator_->file_system()->Clear();
   } else {
@@ -4385,8 +4416,10 @@ class XnaSetupDialog final : public ui::ImGuiDialog {
  public:
   XnaSetupDialog(ui::ImGuiDrawer* imgui_drawer,
                  std::shared_ptr<XnaSetupState> state, bool automatic,
-                 std::function<void(std::filesystem::path)> install)
+                 std::function<void(std::filesystem::path)> install,
+                 std::string title = "Setup XNA")
       : ui::ImGuiDialog(imgui_drawer),
+        title_(std::move(title)),
         state_(std::move(state)),
         automatic_(automatic),
         install_(std::move(install)),
@@ -4397,7 +4430,7 @@ class XnaSetupDialog final : public ui::ImGuiDialog {
     ImGui::SetNextWindowPos(ImVec2(20, 20), ImGuiCond_FirstUseEver);
     bool open = true;
     if (!ImGui::Begin(
-            fmt::format("Setup XNA###{}", window_id_).c_str(), &open,
+            fmt::format("{}###{}", title_, window_id_).c_str(), &open,
             ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
       ImGui::End();
       return;
@@ -4461,6 +4494,7 @@ class XnaSetupDialog final : public ui::ImGuiDialog {
   }
 
  private:
+  std::string title_;
   std::shared_ptr<XnaSetupState> state_;
   bool automatic_ = false;
   bool handed_over_ = false;
@@ -4468,7 +4502,314 @@ class XnaSetupDialog final : public ui::ImGuiDialog {
   uint64_t window_id_;
 };
 
+constexpr const char* kXboxCompatUrl =
+    "https://download.microsoft.com/download/5/0/8/"
+    "508cfd6d-ee87-4ceb-837d-4741a99d4155/BackCompat_07-2007.zip";
+constexpr const char* kXboxCompatSha256 =
+    "AF7D5F924AC325B7AA899EF88BFBF2A34A1E7F1E1C0B13F5BC5BF19EE6324FBA";
+constexpr const char* kXboxCompatBaseFile = "xefu.xex";
+constexpr const char* kXboxCompatUpdateFile = "xefu.xexp";
+constexpr const char* kXboxCompatFiles[] = {
+    "xefu.xexp",      "xefu1_1.xex",    "xefu2.xex",      "xefu3.xex",
+    "xefu5.xex",      "xefu6.xex",      "xefu7.xex",      "xefu7b.xex",
+    "xefutitle5.xex", "xefutitle6.xex", "xefutitle7.xex", "xefutitle7b.xex"};
+
+std::vector<uint8_t> ReadWholeFile(const std::filesystem::path& path) {
+  std::ifstream file(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(file),
+          std::istreambuf_iterator<char>()};
+}
+
+std::string Sha256Hex(const std::vector<uint8_t>& data) {
+  uint8_t hash[SIZE_OF_SHA_256_HASH] = {};
+  calc_sha_256(hash, data.data(), data.size());
+  std::string hex;
+  for (uint8_t byte : hash) {
+    hex += fmt::format("{:02X}", byte);
+  }
+  return hex;
+}
+
+std::filesystem::path FindFileNamed(const std::filesystem::path& folder,
+                                    std::string_view name, int max_depth) {
+  std::error_code ec;
+  auto files = std::filesystem::recursive_directory_iterator(
+      folder, std::filesystem::directory_options::skip_permission_denied, ec);
+  for (; !ec && files != std::filesystem::recursive_directory_iterator();
+       files.increment(ec)) {
+    if (files.depth() >= max_depth) {
+      files.disable_recursion_pending();
+    }
+    if (files->is_regular_file(ec) &&
+        LowerAscii(xe::path_to_utf8(files->path().filename())) == name) {
+      return files->path();
+    }
+  }
+  return {};
+}
+
+const xex2_header* XexHeaderIn(const std::vector<uint8_t>& file) {
+  if (file.size() < sizeof(xex2_header)) {
+    return nullptr;
+  }
+  const auto* header = reinterpret_cast<const xex2_header*>(file.data());
+  return header->magic == cpu::kXEX2Signature &&
+                 header->header_size <= file.size()
+             ? header
+             : nullptr;
+}
+
+bool XexUpdateFits(const std::vector<uint8_t>& base,
+                   const std::vector<uint8_t>& update) {
+  constexpr size_t kSignatureOffset = 0x8;
+  constexpr size_t kSignatureSize = 0x100;
+  const xex2_header* base_header = XexHeaderIn(base);
+  const xex2_header* update_header = XexHeaderIn(update);
+  xex2_opt_delta_patch_descriptor* delta = nullptr;
+  if (!base_header || !update_header ||
+      !cpu::XexModule::GetOptHeader(
+          update_header, XEX_HEADER_DELTA_PATCH_DESCRIPTOR, &delta) ||
+      !delta ||
+      size_t(base_header->security_offset) + kSignatureOffset + kSignatureSize >
+          base.size()) {
+    return false;
+  }
+  uint8_t digest[0x14];
+  sha1::SHA1 sha;
+  sha.processBytes(
+      base.data() + base_header->security_offset + kSignatureOffset,
+      kSignatureSize);
+  sha.finalize(digest);
+  return !std::memcmp(digest, delta->digest_source, sizeof(digest));
+}
+
+std::string InstallXboxCompatPackage(Emulator* emulator,
+                                     const std::filesystem::path& zip,
+                                     const std::filesystem::path& work,
+                                     const std::filesystem::path& target) {
+  if (Sha256Hex(ReadWholeFile(zip)) != kXboxCompatSha256) {
+    return "Compatibility files: FAILED - this isn't the file Nexia expects";
+  }
+  std::error_code ec;
+  const auto unzipped = work / "unzipped";
+  std::filesystem::create_directories(unzipped, ec);
+  if (ec || !kernel::xna::ExtractZipArchive(zip, unzipped)) {
+    return "Compatibility files: FAILED - could not unzip the download";
+  }
+  const auto installer = ReadWholeFile(unzipped / "default.xex");
+  std::vector<uint8_t> image;
+  cpu::XexModule module(emulator->processor(), emulator->kernel_state());
+  if (!XexHeaderIn(installer) ||
+      !module.LoadImageToHost(installer.data(), installer.size(), &image)) {
+    return "Compatibility files: FAILED - could not read Microsoft's installer";
+  }
+
+  constexpr std::string_view kPackageMagic = "PIRS";
+  constexpr size_t kPackageTitleId = 0x360;
+  size_t package_start = 0;
+  for (auto at = image.begin(); package_start == 0;) {
+    at = std::search(at, image.end(), kPackageMagic.begin(),
+                     kPackageMagic.end());
+    if (size_t(image.end() - at) < kPackageTitleId + sizeof(uint32_t)) {
+      return "Compatibility files: FAILED - the installer has no emulator "
+             "package";
+    }
+    if (xe::load_and_swap<uint32_t>(&*at + kPackageTitleId) ==
+        kernel::kXefuID) {
+      package_start = size_t(at - image.begin());
+    }
+    ++at;
+  }
+  const auto package = work / "xefu_package";
+  {
+    std::ofstream out(package, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(image.data() + package_start),
+              std::streamsize(image.size() - package_start));
+    if (!out) {
+      return "Compatibility files: FAILED - could not write the package";
+    }
+  }
+
+  const auto unpacked = work / "unpacked";
+  std::filesystem::create_directories(unpacked, ec);
+  {
+    kernel::xam::ContentPackageContainer container(
+        emulator->file_system(), "\\NexiaXboxCompat", package);
+    auto device =
+        container.IsValidPackage() ? container.MountPackage() : nullptr;
+    if (!device || !device->Initialize()) {
+      return "Compatibility files: FAILED - could not open the package";
+    }
+    uint64_t progress = 0;
+    vfs::VirtualFileSystem::ExtractDeviceFiles(device.get(), unpacked,
+                                               progress);
+  }
+
+  std::filesystem::create_directories(target, ec);
+  for (const char* name : kXboxCompatFiles) {
+    const auto source = FindFileNamed(unpacked, name, 1);
+    if (source.empty()) {
+      return fmt::format("Compatibility files: FAILED - {} is missing", name);
+    }
+    std::filesystem::copy_file(
+        source, target / name,
+        std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+      return fmt::format("Compatibility files: FAILED - {}: {}", name,
+                         ec.message());
+    }
+  }
+  return "Compatibility files: installed in " + xe::path_to_utf8(target);
+}
+
+void RunXboxCompatSetup(std::shared_ptr<XnaSetupState> state,
+                        Emulator* emulator) {
+  state->SetStage(
+      "Downloading the original Xbox compatibility update from\n"
+      "download.microsoft.com...");
+  std::error_code ec;
+  const auto work =
+      std::filesystem::temp_directory_path(ec) / "Nexia" / "Xbox_Compat";
+  std::filesystem::remove_all(work, ec);
+  std::filesystem::create_directories(work, ec);
+  const auto zip = work / "BackCompat_07-2007.zip";
+  const auto target = emulator->XefuFolder();
+  state->downloading.store(true);
+  const bool downloaded = kernel::util::TitleUpdateDownloader::DownloadUrl(
+      kXboxCompatUrl, zip,
+      [state](uint64_t received, uint64_t total) {
+        state->received.store(received);
+        state->total.store(total);
+      },
+      &state->cancel);
+  state->downloading.store(false);
+  if (state->cancel.load()) {
+    state->AddReport("Download: cancelled");
+  } else if (!downloaded) {
+    state->AddReport("Download: FAILED - see the log");
+  } else {
+    state->SetStage("Unpacking the compatibility files...");
+    state->AddReport(InstallXboxCompatPackage(emulator, zip, work, target));
+    if (std::filesystem::exists(target / kXboxCompatUpdateFile, ec) &&
+        !std::filesystem::exists(target / kXboxCompatBaseFile, ec)) {
+      state->AddReport(
+          "\nYou're ready to play. If you have an Xbox 360 hard drive, Import\n"
+          "can add xefu.xex, the exact version some games were made for.");
+    }
+  }
+  std::filesystem::remove_all(work, ec);
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    XELOGE("Xbox Compat Setup:\n{}", state->report);
+  }
+  state->finished.store(true);
+}
+
+std::string ImportXboxCompatBase(const std::filesystem::path& folder,
+                                 const std::filesystem::path& target) {
+  constexpr int kSearchDepth = 2;
+  const auto update = ReadWholeFile(target / kXboxCompatUpdateFile);
+  if (update.empty()) {
+    return "Choose Download first. The file from the hard drive only works "
+           "together with Microsoft's update.";
+  }
+  const auto source = FindFileNamed(folder, kXboxCompatBaseFile, kSearchDepth);
+  if (source.empty()) {
+    return "There is no xefu.xex in that folder.\n\nChoose the Compatibility "
+           "folder from an Xbox 360 hard drive.";
+  }
+  if (!XexUpdateFits(ReadWholeFile(source), update)) {
+    return "That xefu.xex isn't the original version from an Xbox 360 hard "
+           "drive, so Microsoft's update can't be applied to it.";
+  }
+  std::error_code ec;
+  if (!std::filesystem::equivalent(source, target / kXboxCompatBaseFile, ec)) {
+    std::filesystem::copy_file(
+        source, target / kXboxCompatBaseFile,
+        std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+      return "Could not copy xefu.xex: " + ec.message();
+    }
+  }
+  return "xefu.xex is installed. Every game on Microsoft's compatibility list "
+         "now has its emulator.";
+}
+
 }  // namespace
+
+void EmulatorWindow::SetupXboxCompat() {
+  std::string title = "Xbox Compat Setup";
+  std::string body =
+      "Installs what Nexia needs to run original Xbox games.\n\n"
+      "Download gets Microsoft's compatibility update (13 MB) from\n"
+      "download.microsoft.com and unpacks it.\n\n"
+      "Import is optional. It copies xefu.xex, the exact version some games\n"
+      "were made for, from the Compatibility folder of an Xbox 360 hard\n"
+      "drive. Without it, those games use a close match from the update.\n\n";
+  std::error_code ec;
+  const auto folder = emulator_->XefuFolder();
+  const bool updated =
+      std::filesystem::exists(folder / kXboxCompatUpdateFile, ec);
+  const bool imported =
+      std::filesystem::exists(folder / kXboxCompatBaseFile, ec);
+  body += fmt::format("Microsoft's update: {}\nxefu.xex: {}",
+                      updated ? "installed" : "not installed",
+                      imported ? "installed" : "not installed");
+  auto* dialog = new kernel::xam::MessageBoxDialog(
+      imgui_drawer(), title, body, {"Download", "Import", "Cancel"},
+      updated ? 1u : 0u);
+  dialog->set_cancel_button(2);
+  dialog->set_close_callback([this, dialog]() {
+    const uint32_t button = dialog->chosen_button();
+    app_context().CallInUIThreadDeferred([this, button]() {
+      if (button == 0) {
+        StartXboxCompatDownload();
+      } else if (button == 1) {
+        ImportXboxCompatFiles();
+      }
+    });
+  });
+}
+
+void EmulatorWindow::OfferXboxCompatSetup(const std::string& missing_file) {
+  std::string title = "Xbox Compat Setup";
+  std::string body = fmt::format(
+      "This original Xbox game needs {}, which isn't installed.\n\n"
+      "Open Xbox Compat Setup now?",
+      missing_file);
+  auto* dialog = new kernel::xam::MessageBoxDialog(imgui_drawer(), title, body,
+                                                   {"Yes", "No"}, 0);
+  dialog->set_cancel_button(1);
+  dialog->set_close_callback([this, dialog]() {
+    if (dialog->chosen_button() == 0) {
+      app_context().CallInUIThreadDeferred([this]() { SetupXboxCompat(); });
+    }
+  });
+}
+
+void EmulatorWindow::StartXboxCompatDownload() {
+  auto state = std::make_shared<XnaSetupState>();
+  state->SetStage("Starting...");
+  new XnaSetupDialog(
+      imgui_drawer(), state, false, [](std::filesystem::path) {},
+      "Xbox Compat Setup");
+  std::thread(RunXboxCompatSetup, state, emulator_).detach();
+}
+
+void EmulatorWindow::ImportXboxCompatFiles() {
+  auto picker = xe::ui::FilePicker::Create();
+  picker->set_mode(ui::FilePicker::Mode::kOpen);
+  picker->set_type(ui::FilePicker::Type::kDirectory);
+  picker->set_title("Select the Compatibility Folder");
+  if (!picker->Show(window_.get()) || picker->selected_files().empty()) {
+    return;
+  }
+  const std::string result = ImportXboxCompatBase(
+      picker->selected_files().front(), emulator_->XefuFolder());
+  XELOGE("Xbox Compat Setup: {}", result);
+  xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer_.get(), "Xbox Compat Setup",
+                                      result.c_str());
+}
 
 void EmulatorWindow::SetupXna() {
   std::string title = "Setup XNA";

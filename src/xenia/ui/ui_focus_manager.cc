@@ -38,8 +38,8 @@ void UIFocusManager::UpdateInput(
   current_input_.y_pressed = y_pressed;
   current_input_.back_pressed = back_pressed;
   current_input_.start_pressed = start_pressed;
-  current_input_.lb_pressed = lb_pressed;
-  current_input_.rb_pressed = rb_pressed;
+  current_input_.lb_pressed = lb_pressed && !prev_lb_;
+  current_input_.rb_pressed = rb_pressed && !prev_rb_;
 
   // D-pad: detect new presses (not held)
   current_input_.dpad_up_pressed = dpad_up && !prev_dpad_up_;

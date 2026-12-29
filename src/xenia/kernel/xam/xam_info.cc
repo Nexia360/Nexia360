@@ -60,6 +60,7 @@
 #include "xenia/kernel/xthread.h"
 #include "xenia/ui/imgui_dialog.h"
 #include "xenia/ui/imgui_drawer.h"
+#include "xenia/ui/imgui_host_notification.h"
 #include "xenia/ui/window.h"
 #include "xenia/ui/windowed_app_context.h"
 #include "xenia/vfs/devices/disc_image_device.h"
@@ -1108,8 +1109,50 @@ void LaunchDashboardPage(const std::string& launch_path,
   ReloadForLaunch();
 }
 
+void ReportXboxOriginalError(uint32_t code) {
+  std::string reason;
+  switch (code) {
+    case 1:
+    case 6:
+      reason = "The original Xbox emulator doesn't support this game.";
+      break;
+    default:
+      reason =
+          fmt::format("The original Xbox emulator stopped (error {}).", code);
+      break;
+  }
+  XELOGE("Original Xbox: {}", reason);
+  auto* emulator = kernel_state()->emulator();
+  auto* display_window = emulator->display_window();
+  if (!display_window) {
+    return;
+  }
+  display_window->app_context().CallInUIThread(
+      [drawer = emulator->imgui_drawer(), reason]() {
+        new xe::ui::HostNotificationWindow(drawer, "Original Xbox", reason, 0);
+      });
+}
+
 void LaunchTitle(const std::string& launch_path, const std::string& mount_path,
                  const std::string& cmd_line, uint32_t flags) {
+  if (kernel_state()->title_id() == kXefuID) {
+    constexpr uint32_t kShowError = 2;
+    auto& launch_data = kernel_state()
+                            ->GetKernelModule<XamModule>("xam.xex")
+                            ->loader_data()
+                            .launch_data;
+    if (launch_data.size() >= 8 &&
+        xe::load_and_swap<uint32_t>(launch_data.data()) == kShowError) {
+      ReportXboxOriginalError(
+          xe::load_and_swap<uint32_t>(launch_data.data() + 4));
+    }
+    launch_data.clear();
+    if (xe::utf8::lower_ascii(launch_path).ends_with("xbox.xex")) {
+      LaunchTitle(std::string(), std::string(), std::string(), flags);
+      return;
+    }
+  }
+
   std::string page;
   if (ResolveDashboardPage(launch_path, &page)) {
     LaunchDashboardPage(launch_path, page, flags);

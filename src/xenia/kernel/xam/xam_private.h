@@ -60,6 +60,8 @@ std::vector<uint8_t> BuildAvatarEditorLaunchData(const std::u16string& item);
 
 void RegisterIssuedToken(uint32_t token_ptr, uint32_t size);
 
+void StopEthernetLan();
+
 // The title's 219x300 box art from x360db, cached; empty when it has none.
 std::vector<uint8_t> FetchTitleBoxArt(uint32_t title_id);
 

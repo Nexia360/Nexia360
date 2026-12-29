@@ -455,6 +455,18 @@ std::vector<uint8_t> FetchDiscBoxArt(uint32_t title_id) {
   }
 
   std::vector<std::string> urls;
+  if (IsOriginalXboxTitle(title_id)) {
+    const std::string folder = fmt::format(
+        "https://raw.githubusercontent.com/xemu-project/xdb/main/titles/"
+        "{}{}/{:03}/",
+        static_cast<char>(title_id >> 24),
+        static_cast<char>((title_id >> 16) & 0xFF), title_id & 0xFFFF);
+    for (std::string_view name :
+         {"cover_front.jpg", "cover_front.png", "cover_front_thumbnail.jpg",
+          "cover_front_thumbnail.png"}) {
+      urls.push_back(folder + std::string(name));
+    }
+  }
   for (std::string_view base : kX360dbBases) {
     urls.push_back(
         fmt::format("{}titles/{:08X}/artwork/boxart.jpg", base, primary_id));

@@ -125,12 +125,30 @@ static void GuestIcacheFlush(ppc::PPCContext* ppc_context,
   processor->OnCodeSwept(start, length);
 }
 
+static bool IsGuestReadable(Memory* memory, uint32_t kernel_address) {
+  auto heap = memory->LookupHeap(kernel_address);
+  if (!heap) {
+    return false;
+  }
+  uint32_t protect = 0;
+  if (heap->QueryProtect(kernel_address, &protect) &&
+      (protect & kMemoryProtectRead)) {
+    return true;
+  }
+  if (heap->heap_type() != HeapType::kGuestPhysical) {
+    return false;
+  }
+  const uint32_t physical_address =
+      static_cast<PhysicalHeap*>(heap)->GetPhysicalAddress(kernel_address);
+  protect = 0;
+  return physical_address < 0x20000000 &&
+         memory->GetPhysicalHeap()->QueryProtect(physical_address, &protect) &&
+         (protect & kMemoryProtectRead);
+}
+
 static bool ReadGuestWord(Memory* memory, uint32_t address, uint32_t* word) {
   const uint32_t kernel_address = memory->UserModeKernelAddress(address);
-  auto heap = memory->LookupHeap(kernel_address);
-  uint32_t protect = 0;
-  if (!heap || !heap->QueryProtect(kernel_address, &protect) ||
-      !(protect & kMemoryProtectRead)) {
+  if (!IsGuestReadable(memory, kernel_address)) {
     return false;
   }
   *word = xe::load_and_swap<uint32_t>(memory->TranslateForRead(kernel_address));
@@ -139,10 +157,7 @@ static bool ReadGuestWord(Memory* memory, uint32_t address, uint32_t* word) {
 
 static bool IsGuestIcacheFlush(Memory* memory, uint32_t address) {
   const uint32_t kernel_address = memory->UserModeKernelAddress(address);
-  auto heap = memory->LookupHeap(kernel_address);
-  uint32_t protect = 0;
-  if (!heap || !heap->QueryProtect(kernel_address, &protect) ||
-      !(protect & kMemoryProtectRead) ||
+  if (!IsGuestReadable(memory, kernel_address) ||
       (kernel_address & 0xFFF) > 0x1000 - sizeof(kGuestIcacheFlush)) {
     return false;
   }
@@ -165,11 +180,7 @@ class DynamicCodeModule : public Module {
 
   // User mode addresses alias physical memory, so ask about the kernel address.
   bool ContainsAddress(uint32_t address) override {
-    const uint32_t kernel_address = memory_->UserModeKernelAddress(address);
-    auto heap = memory_->LookupHeap(kernel_address);
-    uint32_t protect = 0;
-    return heap && heap->QueryProtect(kernel_address, &protect) &&
-           (protect & kMemoryProtectRead);
+    return IsGuestReadable(memory_, memory_->UserModeKernelAddress(address));
   }
 
   // A physical window's view keeps the protection last set through that
@@ -179,22 +190,29 @@ class DynamicCodeModule : public Module {
     return memory_->TranslateForRead(memory_->UserModeKernelAddress(address));
   }
 
- protected:
-  std::unique_ptr<Function> CreateFunction(uint32_t address) override {
-    auto function = processor_->backend()->CreateGuestFunction(this, address);
+  bool EndsBeforeCallReturn(uint32_t address) override {
+    return LookupSymbol(address, false) != nullptr;
+  }
+
+  void BoundFunction(GuestFunction* function) {
+    const uint32_t address = function->address();
     // Dynamic code has no .pdata so only the swept range bounds the scan. It's
     // used only where the range ends on an unconditional branch. A range that
     // covers part of a function, like a patch or an old sweep of reused
     // memory, rarely does and doesn't cut the function off. A branch that
     // links counts too: XeFu ends its blocks with a bl that never returns.
-    const uint32_t end = function ? processor_->SweptCodeEnd(address) : 0;
+    const uint32_t end = processor_->SweptCodeEnd(address);
     const uint32_t last = ((end + 3) & ~uint32_t(3)) - 4;
     if (end && last > address && ContainsAddress(last) &&
         IsUnconditionalBranch(
             xe::load_and_swap<uint32_t>(TranslateCode(last)))) {
       function->set_end_address(last);
     }
-    return function;
+  }
+
+ protected:
+  std::unique_ptr<Function> CreateFunction(uint32_t address) override {
+    return processor_->backend()->CreateGuestFunction(this, address);
   }
 
  private:
@@ -566,10 +584,7 @@ void Processor::InvalidateCodeRange(uint32_t address, uint32_t length) {
       const uint64_t dropped = ++dynamic_code_dropped_;
       std::string words;
       const uint32_t kernel_address = memory_->UserModeKernelAddress(address);
-      auto heap = memory_->LookupHeap(kernel_address);
-      uint32_t protect = 0;
-      if (heap && heap->QueryProtect(kernel_address, &protect) &&
-          (protect & kMemoryProtectRead)) {
+      if (IsGuestReadable(memory_, kernel_address)) {
         const uint32_t count = std::min<uint32_t>((end - address) / 4 + 1, 4);
         for (uint32_t i = 0; i < count; ++i) {
           const uint32_t at = address + i * 4;
@@ -1010,6 +1025,9 @@ bool Processor::DemandFunction(Function* function) {
     // Symbol is undefined, so define now.
     assert_true(function->is_guest());
     auto* guest_function = static_cast<GuestFunction*>(function);
+    if (IsDynamicCode(module)) {
+      static_cast<DynamicCodeModule*>(module)->BoundFunction(guest_function);
+    }
     if (guest_function->behavior() == Function::Behavior::kDefault &&
         IsGuestIcacheFlush(memory_, guest_function->address())) {
       guest_function->SetupExtern(GuestIcacheFlush);

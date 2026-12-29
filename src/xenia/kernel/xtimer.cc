@@ -38,25 +38,61 @@ void XTimer::Initialize(uint32_t timer_type) {
   assert_not_null(timer_);
 }
 
-X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
-                          uint32_t routine, uint32_t routine_arg, bool resume) {
+void XTimer::InitializeNative(void* native_ptr,
+                              const X_DISPATCH_HEADER* header) {
+  Initialize(header->type == X_OBJECT_TYPES::TimerSynchronizationObject ? 1
+                                                                        : 0);
+  SetNativePointer(memory()->HostToGuestVirtual(native_ptr), true);
+}
+
+static xe::chrono::WinSystemClock::time_point HostDueTime(int64_t due_time) {
   using xe::chrono::WinSystemClock;
   using xe::chrono::XSystemClock;
-
-  std::lock_guard<std::mutex> lock(timer_lock_);
-
-  period_ms = Clock::ScaleGuestDurationMillis(period_ms);
-  WinSystemClock::time_point due_tp;
   if (due_time < 0) {
     // Any timer implementation uses absolute times eventually, convert as early
     // as possible for increased accuracy
     auto after = xe::chrono::hundrednanoseconds(-due_time);
-    due_tp = date::clock_cast<WinSystemClock>(XSystemClock::now() + after);
-  } else {
-    auto due = XSystemClock::from_file_time(due_time);
-    due_tp =
-        date::clock_cast<WinSystemClock>(std::max(due, XSystemClock::now()));
+    return date::clock_cast<WinSystemClock>(XSystemClock::now() + after);
   }
+  auto due = XSystemClock::from_file_time(due_time);
+  return date::clock_cast<WinSystemClock>(std::max(due, XSystemClock::now()));
+}
+
+static xe::chrono::WinSystemClock::time_point ClockTickDueTime(
+    int64_t due_time) {
+  using xe::chrono::WinSystemClock;
+  using xe::chrono::XSystemClock;
+  constexpr uint64_t kTick = 10000;
+  const uint64_t now = XSystemClock::to_file_time(XSystemClock::now());
+  const uint64_t last_tick = now - now % kTick;
+  const uint64_t due = due_time < 0
+                           ? last_tick + (0 - static_cast<uint64_t>(due_time))
+                           : static_cast<uint64_t>(due_time);
+  const uint64_t expiry = due > last_tick ? xe::round_up(due, kTick) : now;
+  return std::max(
+      date::clock_cast<WinSystemClock>(XSystemClock::from_file_time(expiry)),
+      WinSystemClock::now());
+}
+
+X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
+                          std::function<void()> expired) {
+  std::lock_guard<std::mutex> lock(timer_lock_);
+  period_ms = Clock::ScaleGuestDurationMillis(period_ms);
+  const auto due_tp = ClockTickDueTime(due_time);
+  const bool result =
+      period_ms
+          ? timer_->SetRepeatingAt(due_tp, std::chrono::milliseconds(period_ms),
+                                   std::move(expired))
+          : timer_->SetOnceAt(due_tp, std::move(expired));
+  return result ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+}
+
+X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
+                          uint32_t routine, uint32_t routine_arg, bool resume) {
+  std::lock_guard<std::mutex> lock(timer_lock_);
+
+  period_ms = Clock::ScaleGuestDurationMillis(period_ms);
+  const auto due_tp = HostDueTime(due_time);
 
   // Stash routine for callback.
   callback_thread_ = XThread::GetCurrentThread();

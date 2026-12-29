@@ -288,6 +288,16 @@ class Emulator {
   // game's IL.
   X_STATUS LaunchXnaGuestTitle(const std::filesystem::path& path);
 
+  std::filesystem::path XefuFolder() const;
+  std::string TakeMissingXefuFile();
+  bool RunsXboxOriginal() const;
+  std::filesystem::path XboxOriginalDriveFolder() const;
+  bool IsXboxOriginalDisc(const std::filesystem::path& path);
+  std::unique_ptr<vfs::Device> OpenXboxOriginal(
+      const std::filesystem::path& path);
+  X_STATUS LaunchXboxOriginal(const std::filesystem::path& path,
+                              std::string_view xbe_name);
+
   enum class InstallState : uint8_t {
     preparing,
     pending,
@@ -489,6 +499,11 @@ class Emulator {
   // The XBLIG package Xna_TitleLauncher.xex was pointed at, so the played list
   // records the game rather than the shim running it.
   std::filesystem::path xna_guest_package_;
+  std::filesystem::path xbox_original_path_;
+  std::string missing_xefu_file_;
+  uint32_t xbox_original_title_id_ = 0;
+  std::string xbox_original_name_;
+  std::vector<uint8_t> xbox_original_icon_;
   std::string xna_game_name_;
   std::vector<uint8_t> xna_game_icon_;
   std::unique_ptr<kernel::NetworkAdapterManager> network_adapter_manager_;

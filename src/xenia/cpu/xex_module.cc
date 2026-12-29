@@ -398,6 +398,7 @@ int XexModule::ApplyPatch(XexModule* module) {
       assert_always();
       return 6;
     }
+    memory()->Zero(addr_new_mem, size_delta);
   }
 
   // The bytes the image currently has mapped at base_address_.

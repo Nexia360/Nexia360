@@ -139,6 +139,83 @@ dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
 }
 DECLARE_XBOXKRNL_EXPORT1(NtCreateFile, kFileSystem, kImplemented);
 
+dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
+                                  pointer_t<X_OBJECT_ATTRIBUTES> object_attrs,
+                                  pointer_t<X_IO_STATUS_BLOCK> io_status_block,
+                                  lpqword_t allocation_size_ptr,
+                                  dword_t file_attributes, dword_t share_access,
+                                  dword_t creation_disposition,
+                                  dword_t create_options, dword_t options) {
+  constexpr uint32_t kOpenTargetDirectory = 0x4;
+  constexpr uint32_t kObDosDevices = 0xFFFFFFFD;
+  if (!(options & kOpenTargetDirectory)) {
+    return NtCreateFile_entry(handle_out, desired_access, object_attrs,
+                              io_status_block, allocation_size_ptr,
+                              file_attributes, share_access,
+                              creation_disposition, create_options);
+  }
+  if (!object_attrs || !handle_out) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  *handle_out = 0;
+
+  auto object_name =
+      kernel_memory()->TranslateVirtual<X_ANSI_STRING*>(object_attrs->name_ptr);
+  const auto target_path = std::string(StripDosDevicesPrefix(
+      util::TranslateAnsiPath(kernel_memory(), object_name)));
+  if (!IsValidPath(target_path, false)) {
+    return X_STATUS_OBJECT_NAME_INVALID;
+  }
+
+  vfs::Entry* root_entry = nullptr;
+  if (object_attrs->root_directory &&
+      object_attrs->root_directory != kObDosDevices) {
+    auto root_file = kernel_state()->object_table()->LookupObject<XFile>(
+        object_attrs->root_directory);
+    if (!root_file) {
+      return X_STATUS_INVALID_HANDLE;
+    }
+    root_entry = root_file->entry();
+  }
+
+  vfs::File* folder = nullptr;
+  vfs::FileAction action = vfs::FileAction::kDoesNotExist;
+  X_STATUS result = kernel_state()->file_system()->OpenFile(
+      root_entry, xe::utf8::find_base_guest_path(target_path),
+      vfs::FileDisposition::kOpen, desired_access, true, false, &folder,
+      &action);
+  if (result == X_STATUS_OBJECT_NAME_NOT_FOUND ||
+      result == X_STATUS_NO_SUCH_FILE) {
+    result = X_STATUS_OBJECT_PATH_NOT_FOUND;
+  }
+  if (XSUCCEEDED(result)) {
+    action = folder->entry()->GetChild(
+                 xe::utf8::find_name_from_guest_path(target_path))
+                 ? vfs::FileAction::kExists
+                 : vfs::FileAction::kDoesNotExist;
+    const bool synchronous =
+        (create_options & (CreateOptions::FILE_SYNCHRONOUS_IO_ALERT |
+                           CreateOptions::FILE_SYNCHRONOUS_IO_NONALERT)) != 0;
+    const bool allow_buffering =
+        !(create_options & CreateOptions::FILE_NO_INTERMEDIATE_BUFFERING);
+    auto file = object_ref<XFile>(
+        new XFile(kernel_state(), folder, synchronous, allow_buffering));
+    *handle_out = file->handle();
+  }
+  if (io_status_block) {
+    io_status_block->status = result;
+    io_status_block->information =
+        XSUCCEEDED(result) ? static_cast<uint32_t>(action) : 0;
+  }
+  return result;
+}
+DECLARE_XBOXKRNL_EXPORT1(IoCreateFile, kFileSystem, kImplemented);
+
+static bool NeedsByteOffset(const XFile& file, bool has_byte_offset) {
+  return !has_byte_offset && !file.is_synchronous() &&
+         kernel_state()->title_id() == kXefuID;
+}
+
 dword_result_t NtOpenFile_entry(
     lpdword_t handle_out, dword_t desired_access,
     pointer_t<X_OBJECT_ATTRIBUTES> object_attributes,
@@ -177,6 +254,8 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
   auto file = kernel_state()->object_table()->LookupObject<XFile>(file_handle);
   if (!file) {
     result = X_STATUS_INVALID_HANDLE;
+  } else if (XSUCCEEDED(result) && NeedsByteOffset(*file, !!byte_offset_ptr)) {
+    result = X_STATUS_INVALID_PARAMETER;
   }
 
   if (XSUCCEEDED(result)) {
@@ -372,6 +451,8 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
   auto file = kernel_state()->object_table()->LookupObject<XFile>(file_handle);
   if (!file) {
     result = X_STATUS_INVALID_HANDLE;
+  } else if (XSUCCEEDED(result) && NeedsByteOffset(*file, !!byte_offset_ptr)) {
+    result = X_STATUS_INVALID_PARAMETER;
   }
 
   // Execute write.
@@ -806,6 +887,9 @@ dword_result_t NtDeviceIoControlFile_entry(
     auto buffer = output_buffer.as<X_PARTITION_INFO*>();
     buffer->unk = 0;
     buffer->total_size = cache_size;
+  } else if (io_control_code == X_IOCTL_CDROM_AUTHENTICATE_DISC &&
+             kernel_state()->title_id() == kXefuID) {
+    return X_STATUS_SUCCESS;
   } else {
     XELOGD("NtDeviceIoControlFile(0x{:X}) - unhandled IOCTL!",
            uint32_t(io_control_code));
@@ -816,6 +900,27 @@ dword_result_t NtDeviceIoControlFile_entry(
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtDeviceIoControlFile, kFileSystem, kStub);
+
+dword_result_t StfsCreateDevice_entry(lpvoid_t params, dword_t params_size) {
+  constexpr uint32_t kParamsSize = 0x58;
+  return params_size == kParamsSize ? X_STATUS_SUCCESS
+                                    : X_STATUS_INVALID_PARAMETER;
+}
+DECLARE_XBOXKRNL_EXPORT1(StfsCreateDevice, kFileSystem, kStub);
+
+dword_result_t StfsControlDevice_entry(lpvoid_t device, dword_t control_code,
+                                       lpvoid_t buffer) {
+  constexpr uint32_t kLastControlCode = 4;
+  return control_code <= kLastControlCode ? X_STATUS_SUCCESS
+                                          : X_STATUS_INVALID_DEVICE_REQUEST;
+}
+DECLARE_XBOXKRNL_EXPORT1(StfsControlDevice, kFileSystem, kStub);
+
+dword_result_t IoDismountVolume_entry(lpvoid_t device_object) {
+  return device_object ? X_STATUS_SUCCESS : X_STATUS_INVALID_PARAMETER;
+}
+DECLARE_XBOXKRNL_EXPORT1(IoDismountVolume, kFileSystem, kStub);
+
 // device_extension_size = additional bytes of data (aligned up to 8 byte
 // granularity) that will be allocated at the tail of the resulting device
 // object. although it is allocated at the tail, it is accessed through a

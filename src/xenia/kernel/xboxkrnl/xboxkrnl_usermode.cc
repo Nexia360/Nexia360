@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -23,6 +24,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/xbox.h"
@@ -189,7 +191,7 @@ struct UserModeState {
   bool restart_pending = false;
   uint32_t restart_address = 0;
 
-  bool in_user_code = false;
+  std::atomic<bool> in_user_code = false;
   uint32_t leave_value = 0;
 
   ~UserModeState();
@@ -274,6 +276,95 @@ void RestoreInterruptedUserCr(UserModeState* state) {
     context->set_cr((uint32_t(context->cr()) & ~changed) |
                     (frame_cr & changed));
   }
+}
+
+constexpr uint32_t kInterruptLineLatched = 0x08000000;
+constexpr uint32_t kInterruptLineLevel = 0x04000000;
+constexpr uint32_t kInterruptLines =
+    kInterruptLineLatched | kInterruptLineLevel;
+constexpr size_t kMaxInterruptibleThreads = 8;
+std::array<std::atomic<UserModeState*>, kMaxInterruptibleThreads>
+    interruptible_threads;
+
+uint32_t LoadInterruptFrameCr(UserModeState* state) {
+  return xe::load_and_swap<uint32_t>(
+      KernelTranslate(state->interrupt_frame + kKframesCr));
+}
+
+void ApplyInterruptLines(UserModeState* state) {
+  const uint32_t frame_cr = LoadInterruptFrameCr(state);
+  const uint32_t changed = (frame_cr ^ state->interrupted_cr) & kInterruptLines;
+  if (!changed) {
+    return;
+  }
+  auto& lines = GuestContext(state)->cr1;
+  if (changed & kInterruptLineLatched) {
+    lines.cr1_fx = (frame_cr & kInterruptLineLatched) ? 1 : 0;
+  }
+  if (changed & kInterruptLineLevel) {
+    lines.cr1_fex = (frame_cr & kInterruptLineLevel) ? 1 : 0;
+  }
+  state->interrupted_cr ^= changed;
+}
+
+void RegisterInterruptible(UserModeState* state) {
+  for (auto& slot : interruptible_threads) {
+    UserModeState* empty = nullptr;
+    if (slot.compare_exchange_strong(empty, state)) {
+      return;
+    }
+  }
+  XELOGE("User mode: no slot left to deliver interrupts to this thread");
+}
+
+void UnregisterInterruptible(UserModeState* state) {
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  for (auto& slot : interruptible_threads) {
+    UserModeState* expected = state;
+    slot.compare_exchange_strong(expected, nullptr);
+  }
+}
+
+void CaptureInterruptLines(UserModeState* state) {
+  ApplyInterruptLines(state);
+  SaveInterruptedUserCr(state);
+}
+
+void StopUserCode(UserModeState* state) {
+  if (!TitleDpcsRunning()) {
+    state->in_user_code = false;
+    SaveInterruptedUserCr(state);
+    return;
+  }
+  TitleCpuScope cpu_scope(state->thread->active_cpu());
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  ApplyInterruptLines(state);
+  state->in_user_code = false;
+  SaveInterruptedUserCr(state);
+}
+
+void ResumeTrappedUserCode(UserModeState* state) {
+  if (!TitleDpcsRunning()) {
+    RestoreInterruptedUserCr(state);
+    state->in_user_code = true;
+    return;
+  }
+  TitleCpuScope cpu_scope(state->thread->active_cpu());
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  RestoreInterruptedUserCr(state);
+  SaveInterruptedUserCr(state);
+  state->in_user_code = true;
+}
+
+void EnterUserCode(UserModeState* state) {
+  if (!TitleDpcsRunning()) {
+    state->in_user_code = true;
+    return;
+  }
+  TitleCpuScope cpu_scope(state->thread->active_cpu());
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  CaptureInterruptLines(state);
+  state->in_user_code = true;
 }
 
 // Runs guest code from a host frame that nothing returns to.
@@ -455,6 +546,7 @@ bool RenewHandlerFiber(UserModeState* state) {
 }
 
 UserModeState::~UserModeState() {
+  UnregisterInterruptible(this);
   for (auto& user_fiber : fibers) {
     if (user_fiber->fiber && user_fiber->fiber != current_fiber) {
       xe::fiber::Delete(user_fiber->fiber);
@@ -491,8 +583,14 @@ UserModeState* CreateUserMode(XThread* thread) {
   state->kframes = memory->SystemHeapAlloc(kKframesSize);
   state->exception_record = memory->SystemHeapAlloc(kRecordSize);
   state->interrupt_frame = memory->SystemHeapAlloc(kKframesSize);
+  if (state->interrupt_frame) {
+    std::memset(KernelTranslate(state->interrupt_frame), 0, kKframesSize);
+  }
   thread->guest_object<X_KTHREAD>()->unk_128 = state->interrupt_frame;
   tl_user_mode = std::move(state);
+  if (TitleDpcsRunning() && tl_user_mode->interrupt_frame) {
+    RegisterInterruptible(tl_user_mode.get());
+  }
   return tl_user_mode.get();
 }
 
@@ -504,8 +602,7 @@ UserModeState* CreateUserMode(XThread* thread) {
 bool TrapIntoHandler(PPCContext* context, UserModeState* state, uint32_t record,
                      uint32_t resume_address, uint32_t* out_address) {
   auto trapped = state->running;
-  state->in_user_code = false;
-  SaveInterruptedUserCr(state);
+  StopUserCode(state);
   SetUserAddressing(context, false);
   uint8_t* kframes = KernelTranslate(state->kframes);
   SaveKframes(context, kframes, resume_address);
@@ -547,9 +644,8 @@ bool TrapIntoHandler(PPCContext* context, UserModeState* state, uint32_t record,
   }
 
   *out_address = LoadKframes(context, kframes);
-  RestoreInterruptedUserCr(state);
   SetUserAddressing(context, true);
-  state->in_user_code = true;
+  ResumeTrappedUserCode(state);
   return true;
 }
 
@@ -670,6 +766,33 @@ Memory::UserFaultResult UserModeFault(uint32_t fault_address, bool is_write,
 }
 
 }  // namespace
+
+void ResetInterruptedUserCode() {
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  for (auto& slot : interruptible_threads) {
+    slot = nullptr;
+  }
+}
+
+void CaptureInterruptedUserCode() {
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  for (auto& slot : interruptible_threads) {
+    UserModeState* state = slot;
+    if (state && state->in_user_code) {
+      CaptureInterruptLines(state);
+    }
+  }
+}
+
+void DeliverInterruptedUserCode() {
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  for (auto& slot : interruptible_threads) {
+    UserModeState* state = slot;
+    if (state && state->in_user_code) {
+      ApplyInterruptLines(state);
+    }
+  }
+}
 
 dword_result_t KeCreateUserMode_entry(dword_t unknown, lpvoid_t descriptor,
                                       const ppc_context_t& context) {
@@ -833,7 +956,7 @@ dword_result_t KeEnterUserMode_entry(lpvoid_t user_context, dword_t handler,
     state->processor->backend()->PrepareForReentry(guest_context);
   }
   state->running = target;
-  state->in_user_code = true;
+  EnterUserCode(state);
   for (;;) {
     SwitchTo(state, target->fiber);
     // Back on the kernel fiber: user mode left, or a fault was dispatched.
@@ -848,7 +971,7 @@ dword_result_t KeEnterUserMode_entry(lpvoid_t user_context, dword_t handler,
       return 0;
     }
     state->processor->backend()->PrepareForReentry(guest_context);
-    state->in_user_code = true;
+    EnterUserCode(state);
   }
   return state->leave_value;
 }

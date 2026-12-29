@@ -2489,6 +2489,14 @@ dword_result_t XamUserLogon_entry(lpqword_t xuids_ptr, dword_t flags,
   for (uint32_t i = 0; i < XUserMaxUserCount; ++i) {
     xuids[i] = xuids_ptr[i];
   }
+  if (kernel_state()->title_id() == kXefuID) {
+    if (overlapped_ptr) {
+      kernel_state()->CompleteOverlappedImmediate(overlapped_ptr,
+                                                  X_ERROR_SUCCESS);
+      return X_ERROR_IO_PENDING;
+    }
+    return X_ERROR_SUCCESS;
+  }
   return StartUserLogon(xuids, flags, overlapped_ptr.guest_address());
 }
 DECLARE_XAM_EXPORT1(XamUserLogon, kUserProfiles, kImplemented);

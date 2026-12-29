@@ -116,6 +116,8 @@ KernelState::KernelState(Memory* memory, cpu::Processor* processor,
 
 KernelState::~KernelState() {
   StopHangWatchdog();
+  xam::StopEthernetLan();
+  xboxkrnl::ShutdownTitleDpcs();
 
   SetExecutableModule(nullptr);
 
@@ -498,9 +500,9 @@ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
 
   // Create a thread to run in.
   // We start suspended so we can run the debugger prep.
-  auto thread = object_ref<XThread>(
-      new XThread(kernel_state(), module->stack_size(), 0,
-                  module->entry_point(), 0, X_CREATE_SUSPENDED, true, true));
+  auto thread = object_ref<XThread>(new XThread(
+      kernel_state(), module->stack_size(), 0, module->entry_point(), 0,
+      X_CREATE_SUSPENDED | xboxkrnl::AffinityCpu0, true, true));
 
   // We know this is the 'main thread'.
   thread->set_name("Main XThread");
@@ -642,6 +644,10 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module,
         GetSystemProcess()));  // don't think an equivalent exists on real hw
     dispatch_thread_->set_name("Kernel Dispatch");
     dispatch_thread_->Create();
+  }
+
+  if (start_dispatch_thread && executable_module_->title_id() == kXefuID) {
+    xboxkrnl::StartTitleDpcs(this);
   }
 }
 
@@ -1226,6 +1232,18 @@ X_RESULT KernelState::ApplyTitleUpdate(
     }
   }
 
+  if (!patch_module && title_module->title_id() == kXefuID) {
+    const std::string patch_path = title_module->path() + 'p';
+    if (file_system()->ResolvePath(patch_path)) {
+      auto candidate = object_ref<UserModule>(new UserModule(this));
+      if (candidate->LoadFromFile(patch_path) == X_STATUS_SUCCESS) {
+        patch_module = candidate;
+      } else {
+        XELOGE("Original Xbox: could not load {}", patch_path);
+      }
+    }
+  }
+
   const bool from_library = bool(patch_module);
 
   // Fall back to the legacy content-tree lookup.
@@ -1580,6 +1598,8 @@ void KernelState::InitXmpVolumePatch() {
 
 void KernelState::TerminateTitle(bool clear_handles) {
   XELOGD("KernelState::TerminateTitle");
+  xam::StopEthernetLan();
+  xboxkrnl::StopTitleDpcs();
   xmp_volume_patch_.reset();
   // Emulator::TerminateTitle drops the UPDATE: mount right after this.
   mounted_title_update_path_.clear();
@@ -2357,6 +2377,7 @@ void KernelState::EmulateCPInterruptDPC(uint32_t interrupt_callback,
 
   auto pcr = memory()->TranslateVirtual<X_KPCR*>(thread->pcr_ptr());
 
+  xboxkrnl::TitleInterruptScope title_interrupt(current_context, cpu);
   DPCImpersonationScope dpc_scope{};
   BeginDPCImpersonation(current_context, dpc_scope);
 
