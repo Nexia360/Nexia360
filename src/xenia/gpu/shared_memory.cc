@@ -483,6 +483,13 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
     return true;
   }
 
+  if (upload_tracking_) {
+    for (unsigned int i = 0; i < current_upload_range; ++i) {
+      tracked_uploads_.emplace_back(uploads[i].first << page_size_log2_,
+                                    uploads[i].second << page_size_log2_);
+    }
+  }
+
   return UploadRanges(uploads, current_upload_range);
 }
 

@@ -22,6 +22,7 @@
 
 #include "xenia/base/math.h"
 #include "xenia/base/ring_buffer.h"
+#include "xenia/base/stall_meter.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
@@ -73,6 +74,11 @@ constexpr size_t kFastZPDCacheMaxEntries = 1024;
 
 class GraphicsSystem;
 class Shader;
+class SharedMemory;
+
+namespace draw_util {
+struct MemExportRange;
+}  // namespace draw_util
 
 struct SwapState {
   // Lock must be held when changing data in this structure.
@@ -226,6 +232,51 @@ class CommandProcessor {
   // rarely needed, most register writes have no special logic here
   XE_NOINLINE
   void HandleSpecialRegisterWrite(uint32_t index, uint32_t value);
+
+  struct MemexportReadbackRange {
+    uint32_t address;
+    uint32_t size;
+    uint32_t snapshot_offset;
+    size_t first_upload = 0;
+  };
+
+  static constexpr uint32_t kMaxGrownReadbackBufferSize = 64 * 1024 * 1024;
+
+  virtual void FlushReadback() {}
+
+  bool IsReadbackPending() const {
+    return !memexport_readback_pending_.empty();
+  }
+
+  void FlushReadbackIfPending() {
+    if (IsReadbackPending()) {
+      FlushReadback();
+    }
+  }
+
+  void FlushReadbackBeforeDraw(SharedMemory& shared_memory, bool is_draw);
+
+  uint32_t GatherMemexportReadbackRanges(
+      const std::vector<draw_util::MemExportRange>& memexport_ranges);
+
+  bool MemexportReadbackFits(uint32_t size, uint32_t half_size) const {
+    return uint64_t(memexport_readback_pending_size_) + size <= half_size;
+  }
+
+  uint32_t GetGrownReadbackBufferSize(uint32_t size) const;
+
+  uint32_t AddMemexportReadbackRange(uint32_t address, uint32_t size);
+
+  void WriteMemexportReadbackToGuest(const uint8_t* mapping,
+                                     uint32_t half_size);
+
+  void ClearReadback();
+
+  SharedMemory* memexport_readback_shared_memory_ = nullptr;
+
+  std::vector<MemexportReadbackRange> memexport_readback_draw_ranges_;
+  std::vector<MemexportReadbackRange> memexport_readback_pending_;
+  uint32_t memexport_readback_pending_size_ = 0;
 
   virtual void WriteRegister(uint32_t index, uint32_t value);
 

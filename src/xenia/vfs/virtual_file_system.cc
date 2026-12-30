@@ -60,7 +60,7 @@ bool VirtualFileSystem::RegisterSymbolicLink(const std::string_view path,
     return xe::utf8::equal_case(path, s.first);
   });
   if (it != symlinks_.end()) {
-    XELOGE("Trying to re-register already registered symbolic link: {} => {}",
+    XELOGI("Trying to re-register already registered symbolic link: {} => {}",
            path, target);
     return false;
   }
@@ -267,7 +267,7 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
     // Supress logging the error for ShaderDumpxe:\CompareBackEnds as this is
     // not an actual problem nor something we care about.
     if (path != "ShaderDumpxe:\\CompareBackEnds") {
-      XELOGE("ResolvePath({}) failed - device not found", path);
+      XELOGD("ResolvePath({}) failed - device not found", path);
     }
     return nullptr;
   }
@@ -481,7 +481,7 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
         return X_STATUS_ACCESS_DENIED;
       case FileDisposition::kSuperscede:
         // Replace (by delete + recreate).
-        XELOGE("[vfs-delete] supersede {} replaces the existing {}", path,
+        XELOGI("[vfs-delete] supersede {} replaces the existing {}", path,
                entry->attributes() & kFileAttributeDirectory ? "directory"
                                                              : "file");
         if (!entry->Delete()) {
@@ -498,7 +498,7 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
       case FileDisposition::kOverwrite:
       case FileDisposition::kOverwriteIf:
         // Overwrite (we do by delete + recreate).
-        XELOGE("[vfs-delete] overwrite {} replaces the existing {}", path,
+        XELOGI("[vfs-delete] overwrite {} replaces the existing {}", path,
                entry->attributes() & kFileAttributeDirectory ? "directory"
                                                              : "file");
         if (!entry->Delete()) {

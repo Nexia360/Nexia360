@@ -9,7 +9,15 @@
 
 #include "xenia/kernel/xboxkrnl/xboxkrnl_video.h"
 
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+
 #include "xenia/base/logging.h"
+#include "xenia/base/platform.h"
+#include "xenia/base/stall_meter.h"
+#include "xenia/cpu/thread_state.h"
 #include "xenia/emulator.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/kernel/kernel_state.h"
@@ -17,7 +25,12 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_rtl.h"
 #include "xenia/kernel/xconfig.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/xbox.h"
+
+#if XE_PLATFORM_WIN32
+#include "xenia/base/platform_win.h"
+#endif
 
 DEFINE_bool(interlaced, false, "Toggles interlaced mode.", "Video");
 // BT.709 on modern monitors and TVs looks the closest to the Xbox 360 connected
@@ -310,6 +323,18 @@ void VdShutdownEngines_entry() {
 }
 DECLARE_XBOXKRNL_EXPORT1(VdShutdownEngines, kVideo, kStub);
 
+void VdSetStudioRGBMode_entry() {}
+DECLARE_XBOXKRNL_EXPORT1(VdSetStudioRGBMode, kVideo, kStub);
+
+void VdReadEEDIDBlock_entry() {}
+DECLARE_XBOXKRNL_EXPORT1(VdReadEEDIDBlock, kVideo, kStub);
+
+void VdSetWSSOption_entry() {}
+DECLARE_XBOXKRNL_EXPORT1(VdSetWSSOption, kVideo, kStub);
+
+void VdSetColorProfileAdjustment_entry() {}
+DECLARE_XBOXKRNL_EXPORT1(VdSetColorProfileAdjustment, kVideo, kStub);
+
 dword_result_t VdGetGraphicsAsicID_entry() {
   // Games compare for < 0x10 and do VdInitializeEDRAM, else other
   // (retrain/etc).
@@ -463,6 +488,127 @@ dword_result_t VdRetrainEDRAM_entry(unknown_t unk0, unknown_t unk1,
 }
 DECLARE_XBOXKRNL_EXPORT1(VdRetrainEDRAM, kVideo, kStub);
 
+static std::string DescribeXefuPresents(const cpu::ppc::PPCContext* context) {
+  constexpr uint32_t kSwapReturnAddress = 0x820F4B08;
+  constexpr uint32_t kIntervalOffset = 0x33B8;
+  constexpr uint32_t kRefreshCountOffset = 0x3B2C;
+  constexpr uint32_t kPresentCountOffset = 0x3B38;
+  static uint32_t refreshes_before = 0;
+  static uint32_t presents_before = 0;
+  if (kernel_state()->title_id() != kXefuID ||
+      uint32_t(context->lr) != kSwapReturnAddress) {
+    return {};
+  }
+  const uint8_t* device =
+      kernel_memory()->TranslateVirtual<uint8_t*>(uint32_t(context->r[31]));
+  const uint32_t interval =
+      xe::load_and_swap<uint32_t>(device + kIntervalOffset);
+  const uint32_t refreshes =
+      xe::load_and_swap<uint32_t>(device + kRefreshCountOffset);
+  const uint32_t presents =
+      xe::load_and_swap<uint32_t>(device + kPresentCountOffset);
+  std::string text =
+      fmt::format(" | interval {:X}, refreshes {}, presents {}", interval,
+                  refreshes - refreshes_before, presents - presents_before);
+  refreshes_before = refreshes;
+  presents_before = presents;
+  return text;
+}
+
+static uint32_t FindXboxKernelExport(uint32_t kernel, uint32_t ordinal) {
+  constexpr uint32_t kKernelSize = 0x100000;
+  auto read = [kernel](uint32_t offset) -> uint32_t {
+    return offset < kKernelSize
+               ? xe::load<uint32_t>(
+                     kernel_memory()->TranslatePhysical(kernel + offset))
+               : 0;
+  };
+  if ((read(0) & 0xFFFF) != 0x5A4D) {
+    return 0;
+  }
+  const uint32_t exports = read(read(0x3C) + 0x78);
+  if (!exports) {
+    return 0;
+  }
+  const uint32_t index = ordinal - read(exports + 0x10);
+  if (index >= read(exports + 0x14)) {
+    return 0;
+  }
+  const uint32_t offset = read(read(exports + 0x1C) + index * 4);
+  return offset && offset < kKernelSize ? kernel + offset : 0;
+}
+
+static std::string DescribeXboxClock(uint64_t elapsed) {
+  constexpr uint32_t kXboxKernel = 0x10010000;
+  constexpr uint32_t kTickCountOrdinal = 156;
+  static uint32_t before = 0;
+  if (kernel_state()->title_id() != kXefuID) {
+    return {};
+  }
+  const uint32_t address = FindXboxKernelExport(kXboxKernel, kTickCountOrdinal);
+  if (!address) {
+    return " | xbox clock not found";
+  }
+  const uint32_t ticks =
+      xe::load<uint32_t>(kernel_memory()->TranslatePhysical(address));
+  std::string text =
+      fmt::format(" | xbox clock {} ms ({}%)", ticks - before,
+                  elapsed ? (ticks - before) * uint64_t(100000) / elapsed : 0);
+  before = ticks;
+  return text;
+}
+
+static std::string DescribeBusyThreads(uint64_t elapsed) {
+#if XE_PLATFORM_WIN32
+  static std::map<uint32_t, uint64_t> before;
+  std::vector<std::pair<uint64_t, std::string>> busy;
+  for (auto& thread :
+       kernel_state()->object_table()->GetObjectsByType<XThread>()) {
+    if (!thread->thread()) {
+      continue;
+    }
+    FILETIME created, exited, in_kernel, in_user;
+    if (!GetThreadTimes(thread->thread()->native_handle(), &created, &exited,
+                        &in_kernel, &in_user)) {
+      continue;
+    }
+    const uint64_t used =
+        ((uint64_t(in_kernel.dwHighDateTime) << 32) | in_kernel.dwLowDateTime) +
+        ((uint64_t(in_user.dwHighDateTime) << 32) | in_user.dwLowDateTime);
+    uint64_t& last = before[thread->handle()];
+    const uint64_t spent = used >= last ? used - last : used;
+    last = used;
+    const uint64_t percent = elapsed ? spent * 10 / elapsed : 0;
+    if (percent >= 5) {
+      busy.emplace_back(percent,
+                        fmt::format("{:08X} '{}' {}%", thread->handle(),
+                                    thread->name(), percent));
+    }
+  }
+  std::sort(busy.rbegin(), busy.rend());
+  std::string text;
+  for (const auto& [percent, name] : busy) {
+    text += " | " + name;
+  }
+  return text;
+#else
+  return {};
+#endif
+}
+
+static void LogFrameSecond() {
+  uint64_t elapsed = 0;
+  uint32_t frames = 0;
+  const std::string spent = stall_meter::TakeSecond(&elapsed, &frames);
+  if (spent.empty()) {
+    return;
+  }
+  const auto* context = XThread::GetCurrentThread()->thread_state()->context();
+  XELOGI("[frames] {} in {:.0f} ms{}{}{}", frames, elapsed / 1000.0,
+         DescribeXboxClock(elapsed), DescribeXefuPresents(context), spent);
+  XELOGI("[threads]{}", DescribeBusyThreads(elapsed));
+}
+
 void VdSwap_entry(
     lpvoid_t buffer_ptr,        // ptr into primary ringbuffer
     lpvoid_t fetch_ptr,         // frontbuffer Direct3D 9 texture header fetch
@@ -479,6 +625,9 @@ void VdSwap_entry(
   assert(texture_format_ptr);
   assert(width);
   assert(height);
+
+  stall_meter::OnFrame();
+  LogFrameSecond();
 
   namespace xenos = xe::gpu::xenos;
 

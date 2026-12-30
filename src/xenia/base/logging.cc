@@ -60,9 +60,10 @@ DEFINE_uint32(log_mask, 0,
               "Logging");
 
 DEFINE_int32(
-    log_level, 2,
+    log_level, 0,
     "Maximum level to be logged. (0=error, 1=warning, 2=info, 3=debug)",
     "Logging");
+UPDATE_from_int32(log_level, 2026, 12, 30, 14, 2);
 
 namespace dp = disruptorplus;
 using namespace xe::literals;

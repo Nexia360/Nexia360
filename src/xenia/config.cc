@@ -30,6 +30,11 @@ DEFINE_uint32(
     "seamless updates if default value of any option is changed.",
     "Config");
 
+DEFINE_bool(enable_title_quirks, true,
+            "Apply the built-in settings known to fix specific games when "
+            "they start. A per-game config file still overrides them.",
+            "General");
+
 namespace config {
 std::string config_name = "nexia360.config.toml";
 std::filesystem::path config_folder;
@@ -148,11 +153,7 @@ void ReadConfig(const std::filesystem::path& file_path,
   XELOGI("Loaded config: {}", file_path);
 }
 
-void ReadGameConfig(const std::filesystem::path& file_path) {
-  if (!cvar::ConfigVars) {
-    return;
-  }
-  const auto config = ParseConfig(file_path);
+static void ApplyGameConfig(const toml::table& config) {
   for (auto& it : *cvar::ConfigVars) {
     auto config_var = static_cast<cvar::IConfigVar*>(it.second);
     toml::path config_key =
@@ -163,7 +164,43 @@ void ReadGameConfig(const std::filesystem::path& file_path) {
       config_var->LoadGameConfigValue(config_key_node.node());
     }
   }
+}
+
+void ReadGameConfig(const std::filesystem::path& file_path) {
+  if (!cvar::ConfigVars) {
+    return;
+  }
+  const auto config = ParseConfig(file_path);
+  ApplyGameConfig(config);
   XELOGI("Loaded game config: {}", file_path);
+}
+
+struct TitleQuirks {
+  std::string_view title_id;
+  std::string_view settings;
+};
+
+static constexpr TitleQuirks kTitleQuirks[] = {
+    {"4D5307D5",
+     "[GPU]\nxenos_sample_positions = true\nwindow_offset_in_edram = false\n"},
+};
+
+static void ApplyTitleQuirks(const std::string_view title_id) {
+  if (!cvar::ConfigVars) {
+    return;
+  }
+  for (const TitleQuirks& quirks : kTitleQuirks) {
+    if (quirks.title_id != title_id) {
+      continue;
+    }
+    try {
+      ApplyGameConfig(toml::parse(quirks.settings));
+      XELOGI("Applied title quirks for {}", title_id);
+    } catch (toml::parse_error& e) {
+      XELOGE("Title quirks for {} do not parse: {}", title_id, e.what());
+    }
+    return;
+  }
 }
 
 void SaveConfig() {
@@ -306,6 +343,14 @@ void SetupConfig(const std::filesystem::path& config_folder) {
 }
 
 void LoadGameConfig(const std::string_view title_id) {
+  if (cvar::ConfigVars) {
+    for (auto& it : *cvar::ConfigVars) {
+      static_cast<cvar::IConfigVar*>(it.second)->ClearGameConfigValue();
+    }
+  }
+  if (cvars::enable_title_quirks) {
+    ApplyTitleQuirks(title_id);
+  }
   const auto game_config_folder = config_folder / "config";
   const auto game_config_path =
       game_config_folder / (std::string(title_id) + game_config_suffix);

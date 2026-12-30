@@ -380,7 +380,7 @@ uint32_t GraphicsSystem::ReadRegister(uint32_t addr) {
       return 0x050002D0;
     default:
       if (!register_file()->IsValidRegister(r)) {
-        XELOGE("GPU: Read from unknown register ({:04X})", r);
+        XELOGI("GPU: Read from unknown register ({:04X})", r);
       }
   }
 

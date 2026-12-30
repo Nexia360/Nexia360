@@ -116,6 +116,7 @@ bool XHttpManager::Close(uint32_t handle) {
 void XHttpManager::CloseAll() {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   handles_.clear();
+  notifications_.clear();
 }
 
 XHttpHandle* XHttpManager::ConnectOf(XHttpHandle* handle) {
@@ -2284,17 +2285,30 @@ std::vector<uint8_t> FetchTitleCoverJacket(uint32_t title_id) {
   return jacket;
 }
 
+static std::atomic<int32_t> xhttp_startups{0};
+
 dword_result_t NetDll_XHttpStartup_entry(dword_t caller, dword_t reserved,
                                          dword_t reserved_ptr) {
+  ++xhttp_startups;
   return 1;
 }
 DECLARE_XAM_EXPORT1(NetDll_XHttpStartup, kNetworking, kImplemented);
 
 dword_result_t NetDll_XHttpShutdown_entry(dword_t caller) {
-  XHttpManager::Get()->CloseAll();
+  int32_t count = xhttp_startups.load();
+  while (count > 0 && !xhttp_startups.compare_exchange_weak(count, count - 1)) {
+  }
+  if (xhttp_startups.load() <= 0) {
+    XHttpManager::Get()->CloseAll();
+  }
   return 1;
 }
 DECLARE_XAM_EXPORT1(NetDll_XHttpShutdown, kNetworking, kImplemented);
+
+void ResetXHttpState() {
+  xhttp_startups = 0;
+  XHttpManager::Get()->CloseAll();
+}
 
 dword_result_t NetDll_XHttpOpen_entry(dword_t caller, lpu16string_t agent,
                                       dword_t access_type, lpu16string_t proxy,

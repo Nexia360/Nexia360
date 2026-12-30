@@ -23,6 +23,9 @@ EntryTable::~EntryTable() {
     Entry* entry = it;
     delete entry;
   }
+  for (Entry* entry : retired_) {
+    delete entry;
+  }
 }
 
 Entry* EntryTable::Get(uint32_t address) {
@@ -98,9 +101,9 @@ void EntryTable::MarkFailed(Entry* entry) {
 
 void EntryTable::Delete(uint32_t address) {
   auto global_lock = global_critical_region_.Acquire();
-  // doesnt this leak memory by not deleting the entry?
   uint32_t idx = map_.IndexForKey(address);
   if (idx != map_.size() && *map_.KeyAt(idx) == address) {
+    retired_.push_back(*map_.ValueAt(idx));
     map_.EraseAt(idx);
   }
 }
@@ -111,6 +114,10 @@ void EntryTable::Clear() {
     delete entry;
   }
   map_.clear();
+  for (Entry* entry : retired_) {
+    delete entry;
+  }
+  retired_.clear();
 }
 
 std::vector<Function*> EntryTable::DeleteRange(uint32_t start, uint32_t end) {
@@ -129,6 +136,28 @@ std::vector<Function*> EntryTable::DeleteRange(uint32_t start, uint32_t end) {
     // Left allocated, like Delete does: code that is already running holds
     // pointers into it and only the next lookup needs to miss.
     removed.push_back(entry->function);
+    retired_.push_back(entry);
+    map_.EraseAt(i);
+  }
+  return removed;
+}
+
+std::vector<uint32_t> EntryTable::DeleteFailedRange(uint32_t start,
+                                                    uint32_t end) {
+  auto global_lock = global_critical_region_.Acquire();
+  std::vector<uint32_t> removed;
+  const uint32_t last =
+      end == UINT32_MAX ? map_.size() : map_.IndexForKey(end + 1);
+  for (uint32_t i = last; i-- > 0;) {
+    Entry* entry = *map_.ValueAt(i);
+    if (entry->address < start) {
+      break;
+    }
+    if (entry->status != Entry::STATUS_FAILED) {
+      continue;
+    }
+    removed.push_back(entry->address);
+    retired_.push_back(entry);
     map_.EraseAt(i);
   }
   return removed;

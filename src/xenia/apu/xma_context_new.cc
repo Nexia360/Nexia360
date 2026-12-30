@@ -402,7 +402,7 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
   const bool is_loop_end_frame = IsLoopEndFrame(data);
 
   if (!data->output_buffer_block_count) {
-    XELOGE("XmaContext {}: Error - Received 0 for output_buffer_block_count!",
+    XELOGI("XmaContext {}: Error - Received 0 for output_buffer_block_count!",
            id());
     return;
   }
@@ -538,7 +538,7 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
       (uint32_t)stream.BitsRemaining(), packet_info.current_frame_size_);
 
   if (bits_to_copy == 0) {
-    XELOGE("XmaContext {}: There is no bits to copy!", id());
+    XELOGI("XmaContext {}: There is no bits to copy!", id());
     SwapInputBuffer(data);
     return;
   }
@@ -949,7 +949,7 @@ const kPacketInfo XmaContextNew::GetPacketInfo(uint8_t* packet,
       }
       packet_info.frame_count_ = xma2_frame_count;
     } else if (xma2_frame_count != packet_info.frame_count_) {
-      XELOGE(
+      XELOGI(
           "XmaContext {}: XMA2 packet header defines different amount of "
           "frames than internally found! (Header: {} Found: {})",
           id(), xma2_frame_count, packet_info.frame_count_);

@@ -12,6 +12,7 @@
 
 #include <optional>
 #include <set>
+#include <string>
 
 #include "xenia/kernel/json/friend_presence_object_json.h"
 #include "xenia/kernel/util/friends_db.h"
@@ -54,6 +55,9 @@ class FriendsManager {
 
   bool UpdateFriend(const uint64_t xuid,
                     const X_ONLINE_FRIEND& update_peer) const;
+
+  bool NameFriend(const uint64_t xuid, const uint64_t friend_xuid,
+                  const std::string& gamertag) const;
 
   bool RemoveFriend(const uint64_t xuid, const uint64_t friend_xuid,
                     bool notify = true) const;

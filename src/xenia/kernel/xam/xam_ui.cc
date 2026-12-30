@@ -2818,29 +2818,10 @@ uint32_t OpenHubKeyboard(const std::string& title, const std::string& text,
 // Add Friend from the hub app: the same path as the Friends dialog's add
 // (xeRequestFriend) - the hub decides, and an accepted request is added
 // locally too. 0 added, 1 waiting for their approval, 2 failed.
-// A friend added by XUID alone is stored as "Friend N" until a presence
-// update brings the real name - which never comes for someone who is not
-// online. The caller usually knows the name, so it is set at once.
 static void NameHubFriend(uint64_t profile_xuid, uint64_t friend_xuid,
                           const std::string& gamertag) {
-  if (gamertag.empty()) {
-    return;
-  }
-  auto* friends = kernel_state()->friends_manager();
-  const auto list = friends->GetFriends(profile_xuid);
-  if (!list) {
-    return;
-  }
-  for (X_ONLINE_FRIEND peer : *list) {
-    if (static_cast<uint64_t>(peer.xuid) != friend_xuid) {
-      continue;
-    }
-    std::memset(peer.Gamertag, 0, sizeof(peer.Gamertag));
-    xe::string_util::copy_truncating(peer.Gamertag, gamertag.c_str(),
-                                     xe::countof(peer.Gamertag));
-    friends->UpdateFriend(profile_xuid, peer);
-    return;
-  }
+  kernel_state()->friends_manager()->NameFriend(profile_xuid, friend_xuid,
+                                                gamertag);
 }
 
 uint32_t RequestHubFriend(uint32_t user_index, uint64_t target_xuid,
@@ -3014,7 +2995,7 @@ HubJoinTarget FindHubJoinTarget(uint32_t title_id, const std::string& update,
   }
   if (const uint32_t version = ParseTitleVersion(running)) {
     MatchRunningVersion(title_id, version, running, &target);
-    XELOGE("HubJoin: {:016X} runs {:08X} version {}, using {}", friend_xuid,
+    XELOGI("HubJoin: {:016X} runs {:08X} version {}, using {}", friend_xuid,
            title_id, running, target.ok ? target.update_id : target.reason);
     return target;
   }

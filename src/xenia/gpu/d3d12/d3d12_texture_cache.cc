@@ -18,6 +18,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/stall_meter.h"
 #include "xenia/gpu/d3d12/d3d12_command_processor.h"
 #include "xenia/gpu/d3d12/d3d12_shared_memory.h"
 #include "xenia/gpu/gpu_flags.h"
@@ -1295,6 +1296,7 @@ D3D12TextureCache::D3D12Texture::D3D12Texture(
 }
 
 D3D12TextureCache::D3D12Texture::~D3D12Texture() {
+  stall_meter::Timer timer(stall_meter::kTextureDestroy);
   auto& d3d12_texture_cache = static_cast<D3D12TextureCache&>(texture_cache());
   for (const auto& descriptor_pair : srv_descriptors_) {
     d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
@@ -1390,6 +1392,7 @@ uint32_t D3D12TextureCache::GetMaxHostTextureDepthOrArraySize(
 
 std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(
     TextureKey key) {
+  stall_meter::Timer timer(stall_meter::kTextureCreate);
   D3D12_RESOURCE_DESC desc;
   desc.Format = GetDXGIResourceFormat(key);
   if (desc.Format == DXGI_FORMAT_UNKNOWN) {
@@ -1881,8 +1884,10 @@ ID3D12Resource* D3D12TextureCache::D3D12Texture::GetOrCreate3DAs2DResource(
 
   auto& d3d12_cache = static_cast<D3D12TextureCache&>(texture_cache());
 
-  // If cached, transition and return.
   if (texture_3d_as_2d_) {
+    if (!d3d12_cache.LoadTextureData(*texture_3d_as_2d_)) {
+      return nullptr;
+    }
     d3d12_cache.command_processor_.PushTransitionBarrier(
         texture_3d_as_2d_->resource(),
         texture_3d_as_2d_->SetResourceState(end_state), end_state);
@@ -1937,8 +1942,6 @@ ID3D12Resource* D3D12TextureCache::D3D12Texture::GetOrCreate3DAs2DResource(
       d3d12_cache, key_2d, resource_2d.Get(), initial_state, false));
 
   if (!d3d12_cache.LoadTextureData(*texture_3d_as_2d_)) {
-    XELOGE("D3D12Texture: Failed to load 3D-as-2D texture data");
-    texture_3d_as_2d_.reset();
     return nullptr;
   }
 

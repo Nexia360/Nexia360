@@ -136,6 +136,7 @@ class Processor {
   bool dynamic_code_enabled() const {
     return dynamic_code_enabled_.load(std::memory_order_relaxed);
   }
+  uint64_t sweep_generation() const { return sweep_generation_.load(); }
   // Makes dynamic code compiled after this call keep every context store, so a
   // guest handler sees current registers for a faulting access.
   void KeepDynamicCodeContextStores() {
@@ -155,6 +156,22 @@ class Processor {
   std::vector<Function*> FindFunctionsWithAddress(uint32_t address);
   void RemoveFunctionByAddress(uint32_t address);
   void FlushCode();
+  void LockForSuspend();
+  void UnlockForSuspend();
+  bool SuspendThreadSafely(xe::threading::Thread* thread,
+                           uint32_t* out_previous_suspend_count = nullptr);
+  class SuspendLock {
+   public:
+    explicit SuspendLock(Processor* processor) : processor_(processor) {
+      processor_->LockForSuspend();
+    }
+    ~SuspendLock() { processor_->UnlockForSuspend(); }
+    SuspendLock(const SuspendLock&) = delete;
+    SuspendLock& operator=(const SuspendLock&) = delete;
+
+   private:
+    Processor* processor_;
+  };
   // Forgets code compiled from [address, address + length), so the next call
   // into it compiles what the guest has since written there, and records the
   // range as the extent of the code the guest wrote.

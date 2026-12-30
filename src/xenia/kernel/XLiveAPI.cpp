@@ -2855,11 +2855,32 @@ void XLiveAPI::MarkMessageUnread(uint64_t xuid, const std::string& id) {
 }
 
 std::optional<HubPlayerCard> XLiveAPI::GetPlayerCard(uint64_t xuid) {
+  auto* friends_db = kernel_state()->xam_state()->friends_db();
+  const bool has_db = friends_db && friends_db->is_open();
+
+  const auto saved_card = [&]() -> std::optional<HubPlayerCard> {
+    auto saved = has_db ? friends_db->GetPlayerCard(xuid) : std::nullopt;
+    if (!saved) {
+      return std::nullopt;
+    }
+    HubPlayerCard card = {};
+    card.gamertag = std::move(saved->gamertag);
+    card.rep = saved->rep;
+    card.gamerscore = saved->gamerscore;
+    card.zone = std::move(saved->zone);
+    card.gamerpic = std::move(saved->gamerpic);
+    return card;
+  };
+
+  if (!IsConnectedToServer()) {
+    return saved_card();
+  }
+
   std::unique_ptr<HTTPResponseObjectJSON> response =
       Get(BuildEndpoint(fmt::format("players/{:016X}/card", xuid)));
 
   if (response->StatusCode() != HTTP_STATUS_CODE::HTTP_OK) {
-    return std::nullopt;
+    return saved_card();
   }
 
   Document doc;
@@ -2867,7 +2888,7 @@ std::optional<HubPlayerCard> XLiveAPI::GetPlayerCard(uint64_t xuid) {
 
   if (!doc.IsObject() || !doc.HasMember("found") || !doc["found"].IsBool() ||
       !doc["found"].GetBool()) {
-    return std::nullopt;
+    return saved_card();
   }
 
   HubPlayerCard card = {};
@@ -2886,6 +2907,17 @@ std::optional<HubPlayerCard> XLiveAPI::GetPlayerCard(uint64_t xuid) {
   }
 
   card.gamerpic = GetUserGamerpicTile(xuid, false);
+
+  if (has_db) {
+    friends_db->SetPlayerCard(xuid, {.gamertag = card.gamertag,
+                                     .rep = card.rep,
+                                     .gamerscore = card.gamerscore,
+                                     .zone = card.zone,
+                                     .gamerpic = card.gamerpic});
+    if (card.gamertag.empty() || card.gamerpic.empty()) {
+      return saved_card();
+    }
+  }
   return card;
 }
 

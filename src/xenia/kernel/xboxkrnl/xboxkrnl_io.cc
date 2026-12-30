@@ -10,6 +10,8 @@
 #include <atomic>
 
 #include "xenia/base/logging.h"
+#include "xenia/base/stall_meter.h"
+#include "xenia/cpu/processor.h"
 #include "xenia/kernel/info/file.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -228,6 +230,23 @@ dword_result_t NtOpenFile_entry(
 }
 DECLARE_XBOXKRNL_EXPORT1(NtOpenFile, kFileSystem, kImplemented);
 
+static void QueueIoCompletion(uint32_t apc_routine, uint32_t apc_context,
+                              uint32_t io_status_block) {
+  constexpr uint32_t kMaxInlineDepth = 16;
+  static thread_local uint32_t inline_depth = 0;
+  auto thread = XThread::GetCurrentThread();
+  if (!(apc_routine & 1) && kernel_state()->title_id() == kXefuID &&
+      inline_depth < kMaxInlineDepth) {
+    uint64_t args[] = {apc_context, io_status_block, 0};
+    ++inline_depth;
+    kernel_state()->processor()->Execute(thread->thread_state(), apc_routine,
+                                         args, xe::countof(args));
+    --inline_depth;
+    return;
+  }
+  thread->EnqueueApc(apc_routine & ~1u, apc_context, io_status_block, 0);
+}
+
 static void SetRequestRegisters(cpu::ppc::PPCContext* context) {
   static std::atomic<uint32_t> request_count{0x10000};
   context->r[0] = 0;
@@ -272,14 +291,20 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
         io_status_block->information = bytes_read;
       }
 
+      if (kernel_state()->title_id() == kXefuID) {
+        XELOGI("[disc] {:.3f} s read '{}' at {:X} size {:X}, got {:X}{}",
+               stall_meter::NowMicros() / 1000000.0, file->entry()->name(),
+               byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : 0,
+               uint32_t(buffer_length), bytes_read,
+               apc_context ? " ahead" : "");
+      }
+
       // Queue the APC callback. It must be delivered via the APC mechanism even
       // though were are completing immediately.
       // Low bit probably means do not queue to IO ports.
       if ((uint32_t)apc_routine_ptr & ~1) {
         if (apc_context && result == X_STATUS_SUCCESS) {
-          auto thread = XThread::GetCurrentThread();
-          thread->EnqueueApc(static_cast<uint32_t>(apc_routine_ptr) & ~1u,
-                             apc_context, io_status_block, 0);
+          QueueIoCompletion(apc_routine_ptr, apc_context, io_status_block);
         }
       }
 
@@ -379,9 +404,7 @@ dword_result_t NtReadFileScatter_entry(
       // Low bit probably means do not queue to IO ports.
       if ((uint32_t)apc_routine_ptr & ~1) {
         if (apc_context) {
-          auto thread = XThread::GetCurrentThread();
-          thread->EnqueueApc(static_cast<uint32_t>(apc_routine_ptr) & ~1u,
-                             apc_context, io_status_block, 0);
+          QueueIoCompletion(apc_routine_ptr, apc_context, io_status_block);
         }
       }
 
@@ -476,9 +499,7 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
       // Low bit probably means do not queue to IO ports.
       if ((uint32_t)apc_routine & ~1) {
         if (apc_context) {
-          auto thread = XThread::GetCurrentThread();
-          thread->EnqueueApc(static_cast<uint32_t>(apc_routine) & ~1u,
-                             apc_context, io_status_block, 0);
+          QueueIoCompletion(apc_routine, apc_context, io_status_block);
         }
       }
 
@@ -568,9 +589,7 @@ dword_result_t NtWriteFileGather_entry(
 
   if ((uint32_t)apc_routine_ptr & ~1) {
     if (apc_context) {
-      auto thread = XThread::GetCurrentThread();
-      thread->EnqueueApc(static_cast<uint32_t>(apc_routine_ptr) & ~1u,
-                         apc_context, io_status_block, 0);
+      QueueIoCompletion(apc_routine_ptr, apc_context, io_status_block);
     }
   }
 

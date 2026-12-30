@@ -240,6 +240,9 @@ class XObject {
   static object_ref<XObject> GetNativeObject(
       KernelState* kernel_state, void* native_ptr,
       X_OBJECT_TYPES as_type = UndefinedObject, bool already_locked = false);
+  static void ReleaseReinitializedNative(KernelState* kernel_state,
+                                         X_DISPATCH_HEADER* header,
+                                         uint32_t guest_address);
   template <typename T>
   static object_ref<T> GetNativeObject(KernelState* kernel_state,
                                        void* native_ptr,

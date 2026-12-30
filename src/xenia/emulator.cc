@@ -472,6 +472,7 @@ X_STATUS Emulator::TerminateTitle(bool clear_handles) {
   processor()->PauseBackgroundTranslation();
   kernel::xam::ResetVoiceCapture();
   kernel::xam::ResetXnetState();
+  kernel::xam::ResetXHttpState();
   XELOGI("TerminateTitle: audio clients");
   if (audio_system()) {
     audio_system()->UnregisterAllClients();
@@ -892,7 +893,7 @@ Emulator::FileSignatureType Emulator::GetFileSignature(
     return FileSignatureType::XISO;
   }
 
-  XELOGE("{}: {} ({:08X})", __func__, path.extension(), magic_value);
+  XELOGI("{}: {} ({:08X})", __func__, path.extension(), magic_value);
   return FileSignatureType::Unknown;
 }
 
@@ -1039,7 +1040,7 @@ X_STATUS Emulator::LaunchXboxOriginal(const std::filesystem::path& path,
     }
     if (!forced_file.starts_with("xefu") ||
         !std::filesystem::is_regular_file(xefu_folder / forced_file, ec)) {
-      XELOGE("Original Xbox: xefu_build '{}' isn't installed, ignoring it",
+      XELOGI("Original Xbox: xefu_build '{}' isn't installed, ignoring it",
              cvars::xefu_build);
       forced_file.clear();
     }
@@ -1048,7 +1049,7 @@ X_STATUS Emulator::LaunchXboxOriginal(const std::filesystem::path& path,
     build_file = forced_file;
   } else if (build_file.empty()) {
     build_file = XefuBuildFile(XefuBuild::kXefu7);
-    XELOGE("Original Xbox: {:08X} is not in the compatibility list, trying {}",
+    XELOGI("Original Xbox: {:08X} is not in the compatibility list, trying {}",
            game_id, build_file);
   }
   if (build == XefuBuild::kXefu && forced_file.empty() &&
@@ -2027,7 +2028,7 @@ void Emulator::Pause() {
     }
 
     if (thread->is_running()) {
-      thread->thread()->Suspend(nullptr);
+      processor()->SuspendThreadSafely(thread->thread());
     }
   }
 
@@ -2213,9 +2214,14 @@ static constexpr std::string_view kDiscDevicePath = "\\Device\\Cdrom0";
 
 // The title id in the disc's default.xex header, 0 when it has none.
 static uint32_t ReadDiscTitleId(vfs::Device* device,
-                                uint32_t* disc_number = nullptr) {
+                                uint32_t* disc_number = nullptr,
+                                std::array<uint8_t, 16>* media_id = nullptr,
+                                bool* has_media_id = nullptr) {
   if (disc_number) {
     *disc_number = 0;
+  }
+  if (has_media_id) {
+    *has_media_id = false;
   }
   vfs::Entry* entry = device->ResolvePath("default.xex");
   if (!entry) {
@@ -2247,6 +2253,20 @@ static uint32_t ReadDiscTitleId(vfs::Device* device,
           if (disc_number) {
             *disc_number = exec->disc_number;
           }
+        }
+        const uint32_t security_offset =
+            reinterpret_cast<const xex2_header*>(header.data())
+                ->security_offset;
+        if (media_id && has_media_id &&
+            uint64_t(security_offset) +
+                    offsetof(xex2_security_info, xgd2_media_id) +
+                    media_id->size() <=
+                header.size()) {
+          const auto* security = reinterpret_cast<const xex2_security_info*>(
+              header.data() + security_offset);
+          std::memcpy(media_id->data(), security->xgd2_media_id,
+                      media_id->size());
+          *has_media_id = true;
         }
       }
     }
@@ -2347,12 +2367,16 @@ void Emulator::OpenDiscTray() {
     inserted_disc_path_.clear();
     inserted_disc_title_id_ = 0;
     inserted_disc_image_.clear();
+    inserted_disc_has_media_id_ = false;
   }
   if (had_disc) {
     file_system_->UnregisterDevice(kDiscDevicePath);
     XELOGI("Disc tray: disc ejected");
   }
   smc->SetTrayState(X_DVD_TRAY_STATE::OPEN);
+  if (had_disc) {
+    return;
+  }
 
   ui::Window* window = display_window();
   if (!window || disc_picker_open_.exchange(true)) {
@@ -2383,8 +2407,22 @@ bool Emulator::InsertDisc(const std::filesystem::path& path) {
            xe::path_to_utf8(path));
     return false;
   }
-  const uint32_t title_id = ReadDiscTitleId(device.get());
+  std::array<uint8_t, 16> media_id = {};
+  bool has_media_id = false;
+  uint32_t title_id =
+      ReadDiscTitleId(device.get(), nullptr, &media_id, &has_media_id);
   std::vector<uint8_t> title_image = ReadDiscTitleImage(device.get(), title_id);
+  if (!title_id) {
+    if (auto info = ReadDiscXbeInfo(device.get(), "default.xbe")) {
+      title_id = info->title_id;
+      if (!info->image_rgba.empty()) {
+        title_image = kernel::xna::avatar::EncodePng(
+            info->image_width, info->image_height, info->image_rgba);
+      }
+      XELOGI("Disc tray: original Xbox {:08X} title image {} byte(s)", title_id,
+             title_image.size());
+    }
+  }
   file_system_->UnregisterDevice(kDiscDevicePath);
   if (!file_system_->RegisterDevice(std::move(device))) {
     XELOGE("Disc tray: could not register {} at {}", xe::path_to_utf8(path),
@@ -2396,11 +2434,23 @@ bool Emulator::InsertDisc(const std::filesystem::path& path) {
     inserted_disc_path_ = path;
     inserted_disc_title_id_ = title_id;
     inserted_disc_image_ = std::move(title_image);
+    inserted_disc_media_id_ = media_id;
+    inserted_disc_has_media_id_ = has_media_id;
   }
   XELOGI("Disc tray: inserted {} (title {:08X})", xe::path_to_utf8(path),
          title_id);
   // Closing is what makes the dashboard look for a disc.
   kernel_state_->smc()->SetTrayState(X_DVD_TRAY_STATE::CLOSED);
+  return true;
+}
+
+bool Emulator::GetInsertedDiscMediaId(uint8_t* media_id) {
+  std::lock_guard<std::mutex> lock(inserted_disc_mutex_);
+  if (inserted_disc_path_.empty() || !inserted_disc_has_media_id_) {
+    return false;
+  }
+  std::memcpy(media_id, inserted_disc_media_id_.data(),
+              inserted_disc_media_id_.size());
   return true;
 }
 
@@ -2524,6 +2574,59 @@ static std::string DescribeHostStack(const HostThreadContext& host) {
   }
   return stack;
 }
+
+static std::string DescribeRawHostStack(const HostThreadContext& host,
+                                        cpu::backend::CodeCache* code_cache) {
+  constexpr uint64_t kBytesBelow = 0x40;
+  constexpr uint64_t kBytesAbove = 0x1000;
+  static constexpr const char* kNames[] = {
+      "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+      "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+  std::string text = "Host registers:\n";
+  for (size_t i = 0; i < 16; ++i) {
+    text +=
+        fmt::format("  {:<3} = {:016X}\n", kNames[i], host.int_registers[i]);
+  }
+  text += "Raw host stack:\n";
+  const uint64_t stack_pointer = host.rsp & ~uint64_t(7);
+  MEMORY_BASIC_INFORMATION region = {};
+  if (!VirtualQuery(reinterpret_cast<const void*>(stack_pointer), &region,
+                    sizeof(region)) ||
+      region.State != MEM_COMMIT ||
+      (region.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+    return text + "  (rsp does not point at readable memory)\n";
+  }
+  const uint64_t region_start = reinterpret_cast<uint64_t>(region.BaseAddress);
+  const uint64_t start = std::max(region_start, stack_pointer - kBytesBelow);
+  const uint64_t end = std::min(region_start + uint64_t(region.RegionSize),
+                                stack_pointer + kBytesAbove);
+  const uint64_t code_base = code_cache->execute_base_address();
+  const uint64_t code_end = code_base + code_cache->total_size();
+  for (uint64_t at = start; at + 8 <= end; at += 8) {
+    const uint64_t value = *reinterpret_cast<const uint64_t*>(at);
+    const int64_t offset = int64_t(at - stack_pointer);
+    std::string name;
+    if (value >= code_base && value < code_end) {
+      if (auto* function = code_cache->LookupFunction(value)) {
+        name = fmt::format("guest {:08X} in function {:08X}",
+                           function->MapMachineCodeToGuestAddress(value),
+                           function->address());
+      } else {
+        name = "translator helper";
+      }
+    } else if (value >> 32) {
+      const std::string described = DescribeHostAddress(value);
+      if (described.find('+') != std::string::npos) {
+        name = described;
+      }
+    }
+    if (name.empty() && offset >= 0x40) {
+      continue;
+    }
+    text += fmt::format("  rsp{:+05X}: {:016X} {}\n", offset, value, name);
+  }
+  return text;
+}
 #endif  // XE_PLATFORM_WIN32
 
 bool Emulator::ExceptionCallbackThunk(Exception* ex, void* data) {
@@ -2598,6 +2701,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     // Or host code faulted on a guest thread - then the host stack names it.
     crash_msg.append("Host stack:\n");
     crash_msg.append(DescribeHostStack(*ex->thread_context()));
+    crash_msg.append(DescribeRawHostStack(*ex->thread_context(), code_cache));
 #endif  // XE_PLATFORM_WIN32
   }
   if (ex->code() == Exception::Code::kAccessViolation) {

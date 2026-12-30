@@ -192,7 +192,7 @@ object_ref<UserModule> LoadSystemModule(
     return nullptr;
   }
   kernel_state()->RetainLoaderModule(module);
-  XELOGE("system ui: loaded {}, handle {:08X}", name, module->hmodule_ptr());
+  XELOGI("system ui: loaded {}, handle {:08X}", name, module->hmodule_ptr());
   return module;
 }
 
@@ -335,7 +335,7 @@ bool SystemUiHost::RequestCreateProfile(uint32_t user_index, uint32_t type,
   after_close_ = nullptr;
   close_requested_ = false;
   state_ = State::kRequested;
-  XELOGE("system ui: create profile asked for, user {}, type {}", user_index_,
+  XELOGI("system ui: create profile asked for, user {}, type {}", user_index_,
          type_);
   return true;
 }
@@ -403,7 +403,7 @@ bool SystemUiHost::RegisterBaseScene() {
 
   const uint32_t result =
       Call(Dash(kRegisterClass), {definition, scratch_ + 0x800});
-  XELOGE("system ui: HUDScene registered, {:08X}", result);
+  XELOGI("system ui: HUDScene registered, {:08X}", result);
   scene_registered_ = !XFAILED(result);
   return scene_registered_;
 }
@@ -430,7 +430,7 @@ void SystemUiHost::LoadSkin() {
       WriteString(fmt::format(u"memory://{:X},{:X}", copy, size));
   const uint32_t result =
       Call(Dash(kLoadVisual), {locator, WriteString(u"hud")});
-  XELOGE("system ui: guide skin loaded, {:08X}", result);
+  XELOGI("system ui: guide skin loaded, {:08X}", result);
   skin_loaded_ = !XFAILED(result);
 }
 
@@ -494,7 +494,7 @@ bool SystemUiHost::Start() {
   load->user_index = user_index_;
 
   uint32_t result = Call(app_handler_, {kMessageLoad, load_ptr, 0});
-  XELOGE("system ui: load message, {:08X}", result);
+  XELOGI("system ui: load message, {:08X}", result);
   if (XFAILED(result)) {
     return false;
   }
@@ -503,7 +503,7 @@ bool SystemUiHost::Start() {
   *Guest<xe::be<uint32_t>>(canvas_ptr) = 0;
   result = Call(app_handler_, {kMessageAttach, kSurface, canvas_ptr});
   canvas_ = *Guest<xe::be<uint32_t>>(canvas_ptr);
-  XELOGE("system ui: attach message, {:08X}, canvas {:08X}, root {:08X}",
+  XELOGI("system ui: attach message, {:08X}, canvas {:08X}, root {:08X}",
          result, canvas_, root);
   if (XFAILED(result) || !canvas_) {
     Call(app_handler_, {kMessageUnload, 0, 0});
@@ -519,7 +519,7 @@ bool SystemUiHost::Start() {
     Call(Dash(kSetVisualPrefix), {canvas_, WriteString(u"hud")});
   }
   result = Call(Dash(kAddChild), {root, canvas_});
-  XELOGE("system ui: on screen, {:08X}", result);
+  XELOGI("system ui: on screen, {:08X}", result);
   return !XFAILED(result);
 }
 
@@ -532,7 +532,7 @@ void SystemUiHost::Stop() {
   if (previous_focus_) {
     Call(Dash(kSetUserFocus), {previous_focus_, previous_focus_user_});
   }
-  XELOGE("system ui: closed");
+  XELOGI("system ui: closed");
 }
 
 void SystemUiHost::Pump() {
@@ -554,7 +554,7 @@ void SystemUiHost::Pump() {
     kernel_state()->BroadcastNotification(kXNotificationSystemUI, false);
     state_ = State::kIdle;
     if (auto fallback = std::exchange(fallback_, nullptr)) {
-      XELOGE("system ui: falling back to the built-in screen");
+      XELOGI("system ui: falling back to the built-in screen");
       fallback();
     }
     return;
@@ -645,7 +645,7 @@ DECLARE_XAM_EXPORT1(XamAppUnrequestLoad, kUI, kStub);
 dword_result_t XamAppLoad_entry(lpstring_t name, dword_t app_id,
                                 lpvoid_t data_ptr, dword_t data_size,
                                 dword_t flags, lpdword_t handle_ptr) {
-  XELOGE("XamAppLoad('{}')", name.value());
+  XELOGI("XamAppLoad('{}')", name.value());
   auto& host = SystemUiHost::Get();
   if (host.OnHostThread() && name.value() == "gamerprofile.xex") {
     const uint32_t user_index = host.user_index();
@@ -657,7 +657,7 @@ dword_result_t XamAppLoad_entry(lpstring_t name, dword_t app_id,
 DECLARE_XAM_EXPORT1(XamAppLoad, kUI, kSketchy);
 
 dword_result_t XamLocateTitle_entry(dword_t title_id, lpvoid_t location_ptr) {
-  XELOGE("XamLocateTitle({:08X})", uint32_t(title_id));
+  XELOGI("XamLocateTitle({:08X})", uint32_t(title_id));
   auto& host = SystemUiHost::Get();
   if (host.OnHostThread()) {
     const uint32_t user_index = host.user_index();
@@ -687,7 +687,7 @@ dword_result_t XamShowMessageBox_entry(dword_t owner, lpu16string_t title,
                                        lpdword_t buttons_ptr,
                                        dword_t default_button,
                                        dword_t callback_ptr, dword_t flags) {
-  XELOGE("XamShowMessageBox('{}', '{}')", xe::to_utf8(title.value()),
+  XELOGI("XamShowMessageBox('{}', '{}')", xe::to_utf8(title.value()),
          xe::to_utf8(text.value()));
   return X_E_FAIL;
 }

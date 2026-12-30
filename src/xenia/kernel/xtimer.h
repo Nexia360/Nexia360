@@ -35,8 +35,10 @@ class XTimer : public XObject {
   X_STATUS SetTimer(int64_t due_time, uint32_t period_ms, uint32_t routine,
                     uint32_t routine_arg, bool resume);
   X_STATUS SetTimer(int64_t due_time, uint32_t period_ms,
-                    std::function<void()> expired);
+                    std::function<void()> expired,
+                    bool from_last_expiry = false);
   X_STATUS Cancel();
+  void CancelForTeardown();
 
  protected:
   xe::threading::WaitHandle* GetWaitHandle() override { return timer_.get(); }
@@ -44,6 +46,7 @@ class XTimer : public XObject {
  private:
   std::unique_ptr<xe::threading::Timer> timer_;
   std::mutex timer_lock_;
+  uint64_t last_expiry_ = 0;
 
   XThread* callback_thread_ = nullptr;
   uint32_t callback_routine_ = 0;

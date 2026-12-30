@@ -13,6 +13,7 @@
 
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/audio_driver.h"
+#include "xenia/apu/audio_meter.h"
 #include "xenia/apu/nop_audio_driver.h"
 #include "xenia/apu/xma_decoder.h"
 #include "xenia/base/assert.h"
@@ -198,6 +199,8 @@ void AudioSystem::WorkerThreadMain() {
       processor_->Execute(worker_thread_->thread_state(), client_callback, args,
                           xe::countof(args));
       callback_active_ = false;
+    } else {
+      ++audio_meter::pumps_skipped;
     }
   }
   worker_running_ = false;
@@ -321,6 +324,7 @@ void AudioSystem::SubmitFrame(size_t index, float* samples) {
     }
     return;
   }
+  audio_meter::OnFrameSubmitted(samples);
   (clients_[index].driver)->SubmitFrame(samples);
 }
 

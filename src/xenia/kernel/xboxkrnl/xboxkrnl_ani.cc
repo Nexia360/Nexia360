@@ -153,7 +153,7 @@ void ReleaseBootAnimationMemory() {
         kernel_memory()->Zero(address, size);
       }
       heap->Release(address);
-      XELOGE("AniStop: released bootanim's physical memory at {:08X}", address);
+      XELOGD("AniStop: released bootanim's physical memory at {:08X}", address);
     }
   }
 }

@@ -40,6 +40,7 @@
 #include "xenia/kernel/xnotifylistener.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/kernel/xthread.h"
+#include "xenia/kernel/xtimer.h"
 #include "xenia/ui/imgui_host_notification.h"
 #include "xenia/vfs/devices/host_path_device.h"
 
@@ -1447,9 +1448,9 @@ void KernelState::DumpGuestThreads(const std::string_view reason) {
     const size_t count = stack_walker->CaptureStackTrace(
         host_thread->native_handle(), host_pcs, 0, xe::countof(host_pcs),
         nullptr, nullptr, nullptr);
+    host_thread->Resume();
     const bool resolved =
         count && stack_walker->ResolveStack(host_pcs, frames, count);
-    host_thread->Resume();
 
     if (!resolved) {
       XELOGE("   <no frames>");
@@ -1596,10 +1597,67 @@ void KernelState::InitXmpVolumePatch() {
   xmp_volume_patch_ = XmpVolumePatch::CreateForTitle(title_id(), this);
 }
 
+namespace {
+// The loader lock: DLL entry points run one at a time, as on the console.
+// Not the global lock - an entry point is guest code, and guest code that
+// resolves a function another thread is compiling waits for it giving back
+// only one level of the global lock. Held across the call as well, the
+// compiling thread could never take it to place the code.
+class LoaderLock {
+ public:
+  void lock() {
+    constexpr uint32_t kSleepAfter = 64;
+    const uint32_t self = xe::threading::current_thread_system_id();
+    if (owner_.load(std::memory_order_acquire) == self) {
+      ++depth_;
+      return;
+    }
+    for (uint32_t tries = 0;; ++tries) {
+      uint32_t expected = 0;
+      if (owner_.compare_exchange_weak(expected, self,
+                                       std::memory_order_acquire)) {
+        depth_ = 1;
+        return;
+      }
+      if (tries > kSleepAfter) {
+        xe::threading::Sleep(std::chrono::milliseconds(1));
+      } else {
+        xe::threading::MaybeYield();
+      }
+    }
+  }
+
+  void unlock() {
+    const uint32_t self = xe::threading::current_thread_system_id();
+    if (owner_.load(std::memory_order_acquire) != self) {
+      return;
+    }
+    if (--depth_ == 0) {
+      owner_.store(0, std::memory_order_release);
+    }
+  }
+
+  void ReleaseFromOthers() {
+    const uint32_t self = xe::threading::current_thread_system_id();
+    uint32_t owner = owner_.load(std::memory_order_acquire);
+    if (owner && owner != self) {
+      owner_.compare_exchange_strong(owner, 0, std::memory_order_release);
+    }
+  }
+
+ private:
+  std::atomic<uint32_t> owner_{0};
+  uint32_t depth_ = 0;
+};
+
+LoaderLock loader_lock;
+}  // namespace
+
 void KernelState::TerminateTitle(bool clear_handles) {
   XELOGD("KernelState::TerminateTitle");
   xam::StopEthernetLan();
   xboxkrnl::StopTitleDpcs();
+  xboxkrnl::ResetDpcs();
   xmp_volume_patch_.reset();
   // Emulator::TerminateTitle drops the UPDATE: mount right after this.
   mounted_title_update_path_.clear();
@@ -1669,7 +1727,7 @@ void KernelState::TerminateTitle(bool clear_handles) {
 
       if (thread->is_running()) {
         if (!emulator_->is_paused()) {
-          thread->thread()->Suspend();
+          processor()->SuspendThreadSafely(thread->thread());
         }
         XELOGI("TerminateTitle: parking thread {:08X} (handle {:08X})",
                thread->thread_id(), thread->handle());
@@ -1681,6 +1739,18 @@ void KernelState::TerminateTitle(bool clear_handles) {
     } else {
       ++it;
     }
+  }
+
+  loader_lock.ReleaseFromOthers();
+  xboxkrnl::ResetDpcs();
+  {
+    auto timers = object_table_.GetObjectsByType<XTimer>();
+    global_lock.unlock();
+    for (auto& timer : timers) {
+      timer->CancelForTeardown();
+    }
+    timers.clear();
+    global_lock.lock();
   }
 
   XELOGI("TerminateTitle: unloading {} user modules ({} held by the loader)",
@@ -1782,22 +1852,13 @@ void KernelState::UnregisterThread(XThread* thread) {
   }
 }
 
-namespace {
-// The loader lock: DLL entry points run one at a time, as on the console.
-// Not the global lock - an entry point is guest code, and guest code that
-// resolves a function another thread is compiling waits for it giving back
-// only one level of the global lock. Held across the call as well, the
-// compiling thread could never take it to place the code.
-std::recursive_mutex loader_lock;
-}  // namespace
-
 void KernelState::OnThreadExecute(XThread* thread) {
   // Must be called on executing thread.
   assert_true(XThread::GetCurrentThread() == thread);
 
   // Call DllMain(DLL_THREAD_ATTACH) for each user module:
   // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
-  std::lock_guard<std::recursive_mutex> loader(loader_lock);
+  std::lock_guard<LoaderLock> loader(loader_lock);
   std::vector<std::pair<object_ref<UserModule>, uint64_t>> attach;
   {
     auto global_lock = global_critical_region_.Acquire();
@@ -1831,7 +1892,7 @@ void KernelState::OnThreadExit(XThread* thread) {
   // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
   // Under the loader lock, not the global one, as in OnThreadExecute.
   {
-    std::lock_guard<std::recursive_mutex> loader(loader_lock);
+    std::lock_guard<LoaderLock> loader(loader_lock);
     std::vector<object_ref<UserModule>> detach;
     {
       auto global_lock = global_critical_region_.Acquire();
@@ -2391,6 +2452,7 @@ void KernelState::EmulateCPInterruptDPC(uint32_t interrupt_callback,
   xboxkrnl::xeKeSetCurrentProcessType(X_PROCTYPE_IDLE, current_context);
 
   EndDPCImpersonation(current_context, dpc_scope);
+  xboxkrnl::RunDeferredDpcs(current_context);
   interrupt_dispatch_count_.fetch_sub(1);
 }
 

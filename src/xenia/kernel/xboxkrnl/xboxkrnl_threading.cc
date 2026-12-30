@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <mutex>
 #include <unordered_set>
 
 #include "xenia/base/atomic.h"
@@ -23,6 +24,7 @@
 #include "xenia/cpu/thread_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/system_ui_host.h"
+#include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xsemaphore.h"
 #include "xenia/kernel/xtimer.h"
@@ -623,8 +625,14 @@ dword_result_t KeTlsSetValue_entry(dword_t tls_index, dword_t tls_value) {
 }
 DECLARE_XBOXKRNL_EXPORT1(KeTlsSetValue, kThreading, kImplemented);
 
+static void ReleaseReinitializedObject(X_DISPATCH_HEADER* header,
+                                       uint32_t guest_address) {
+  XObject::ReleaseReinitializedNative(kernel_state(), header, guest_address);
+}
+
 void KeInitializeEvent_entry(pointer_t<X_KEVENT> event_ptr, dword_t event_type,
                              dword_t initial_state) {
+  ReleaseReinitializedObject(&event_ptr->header, event_ptr.guest_address());
   event_ptr.Zero();
   event_ptr->header.type = static_cast<X_OBJECT_TYPES>(event_type.value());
   event_ptr->header.signal_state = initial_state.value();
@@ -797,6 +805,8 @@ DECLARE_XBOXKRNL_EXPORT2(NtClearEvent, kThreading, kImplemented,
 // https://msdn.microsoft.com/en-us/library/windows/hardware/ff552150(v=vs.85).aspx
 void KeInitializeSemaphore_entry(pointer_t<X_KSEMAPHORE> semaphore_ptr,
                                  dword_t count, dword_t limit) {
+  ReleaseReinitializedObject(&semaphore_ptr->header,
+                             semaphore_ptr.guest_address());
   semaphore_ptr.Zero();
   semaphore_ptr->header.type = SemaphoreObject;
   semaphore_ptr->header.signal_state = (uint32_t)count;
@@ -1335,6 +1345,7 @@ void KfReleaseSpinLock_entry(pointer_t<X_KSPINLOCK> lock_ptr, dword_t old_irql,
   xeKeKfReleaseSpinLock(ppc_ctx, lock_ptr, old_irql, true);
   if (old_irql < 2) {
     LeaveTitleDispatch(ppc_ctx);
+    RunDeferredDpcs(ppc_ctx);
   }
 }
 
@@ -1414,6 +1425,7 @@ void KfLowerIrql_entry(dword_t new_irql, const ppc_context_t& ctx) {
   xeKfLowerIrql(ctx, static_cast<unsigned char>(new_irql));
   if (new_irql < 2) {
     LeaveTitleDispatch(ctx);
+    RunDeferredDpcs(ctx);
   }
 }
 DECLARE_XBOXKRNL_EXPORT2(KfLowerIrql, kThreading, kImplemented, kHighFrequency);
@@ -1537,10 +1549,13 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
   // use guest stack for temporaries
   uint32_t old_stack_pointer = static_cast<uint32_t>(ctx->r[1]);
 
-  uint32_t scratch_address = old_stack_pointer - 16;
-  ctx->r[1] = old_stack_pointer - 32;
+  constexpr uint32_t kCallerLeftoverSize = 0x200;
+  uint32_t scratch_address = old_stack_pointer - kCallerLeftoverSize - 16;
+  ctx->r[1] = scratch_address - 16;
 
+  bool delivered = false;
   while (!user_apc_queue.empty(ctx)) {
+    delivered = true;
     uint32_t apc_ptr = user_apc_queue.flink_ptr;
 
     if (!IsGuestWritableListEntry(apc_ptr, ctx)) {
@@ -1621,6 +1636,9 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
   ctx->r[1] = old_stack_pointer;
 
   xeKeKfReleaseSpinLock(ctx, &current_thread->apc_lock, unlocked_irql);
+  if (delivered) {
+    xe::threading::AlertableSleep(std::chrono::milliseconds(0));
+  }
   return alert_status;
 }
 
@@ -1814,6 +1832,7 @@ struct QueuedTitleDpc {
 struct TitleDispatchState {
   uint32_t held_cpu = kNoTitleCpu;
   bool in_dpc = false;
+  uint32_t dpc_address = 0;
   std::deque<QueuedTitleDpc> deferred;
 };
 
@@ -1889,6 +1908,7 @@ void RunTitleDpc(PPCContext* context, const QueuedTitleDpc& queued) {
     DPCImpersonationScope dpc_scope{};
     kernel_state()->BeginDPCImpersonation(context, dpc_scope);
     title_dispatch.in_dpc = true;
+    title_dispatch.dpc_address = queued.work ? 0 : queued.address;
     xeKeSetCurrentProcessType(X_PROCTYPE_TITLE, context);
     CaptureInterruptedUserCode();
     if (queued.work) {
@@ -1901,6 +1921,7 @@ void RunTitleDpc(PPCContext* context, const QueuedTitleDpc& queued) {
     DeliverInterruptedUserCode();
     xeKeSetCurrentProcessType(X_PROCTYPE_IDLE, context);
     title_dispatch.in_dpc = false;
+    title_dispatch.dpc_address = 0;
     kernel_state()->EndDPCImpersonation(context, dpc_scope);
     kpcr->prcb_data.current_cpu = previous_cpu;
   }
@@ -1916,9 +1937,11 @@ void RunDeferredTitleDpcs(PPCContext* context) {
   }
 }
 
-void TitleDpcWorker() {
+std::atomic<uint32_t> title_dpc_worker_generation{0};
+
+void TitleDpcWorker(uint32_t generation) {
   auto global_lock = xe::global_critical_region::AcquireDirect();
-  while (!title_dpc_worker_stop) {
+  while (!title_dpc_worker_stop && generation == title_dpc_worker_generation) {
     if (title_dpc_queue.empty()) {
       title_dpc_ready.wait(global_lock);
       continue;
@@ -1931,6 +1954,10 @@ void TitleDpcWorker() {
       auto* context = XThread::GetCurrentThread()->thread_state()->context();
       RunTitleDpc(context, queued);
       RunDeferredTitleDpcs(context);
+      xam::CheckXboxOriginalCrash();
+    }
+    if (generation != title_dpc_worker_generation) {
+      return;
     }
     title_dpc_worker_busy = false;
     global_lock.lock();
@@ -1942,24 +1969,36 @@ void PostTitleDpc(uint32_t address, uint32_t cpu) {
   title_dpc_ready.notify_one();
 }
 
+uint32_t InsertDpc(PPCContext* context, uint32_t address, uint32_t arg1,
+                   uint32_t arg2);
+std::atomic<uint32_t> dpc_generation{0};
+
 void TitleTimerExpired(uint32_t timer_address, uint32_t address, bool repeats) {
-  if (!title_dpcs_enabled) {
-    return;
-  }
   auto global_lock = xe::global_critical_region::AcquireDirect();
-  if (!title_dpcs_enabled) {
-    return;
-  }
   auto* timer = kernel_memory()->TranslateVirtual<X_KTIMER*>(timer_address);
   timer->header.signal_state = 1;
   if (!repeats) {
     timer->header.inserted = 0;
   }
-  if (!address || !title_dpcs_inserted.insert(address).second) {
+  if (!address) {
+    return;
+  }
+  const uint64_t time = Clock::QueryGuestSystemTime();
+  if (!title_dpcs_enabled) {
+    kernel_state()->QueueDispatch([address, time,
+                                   generation = dpc_generation.load()]() {
+      if (generation != dpc_generation.load()) {
+        return;
+      }
+      InsertDpc(XThread::GetCurrentThread()->thread_state()->context(), address,
+                static_cast<uint32_t>(time), static_cast<uint32_t>(time >> 32));
+    });
+    return;
+  }
+  if (!title_dpcs_inserted.insert(address).second) {
     return;
   }
   auto* dpc = kernel_memory()->TranslateVirtual<XDPC*>(address);
-  const uint64_t time = Clock::QueryGuestSystemTime();
   dpc->arg1 = static_cast<uint32_t>(time);
   dpc->arg2 = static_cast<uint32_t>(time >> 32);
   PostTitleDpc(address, TitleDpcCpu(dpc, 0));
@@ -1992,7 +2031,127 @@ uint32_t InsertTitleDpc(PPCContext* context, uint32_t address, uint32_t arg1,
   return 1;
 }
 
+struct QueuedDpc {
+  uint32_t address = 0;
+  uint32_t cpu = 0;
+  uint32_t generation = 0;
+};
+
+struct DpcDispatchState {
+  bool in_dpc = false;
+  std::deque<QueuedDpc> deferred;
+};
+
+std::array<TitleCpuLock, kTitleCpuCount> dpc_cpu_locks;
+std::mutex dpc_queued_mutex;
+std::unordered_set<uint32_t> dpcs_queued;
+thread_local DpcDispatchState dpc_dispatch;
+
+bool AcquireDpcCpu(const QueuedDpc& queued) {
+  constexpr uint32_t kYieldAfter = 64;
+  constexpr uint32_t kSleepAfter = 4096;
+  const uint32_t self = xe::threading::current_thread_system_id();
+  auto& owner = dpc_cpu_locks[queued.cpu].owner;
+  for (uint32_t tries = 0;; ++tries) {
+    uint32_t expected = 0;
+    if (owner.compare_exchange_weak(expected, self,
+                                    std::memory_order_acquire)) {
+      return true;
+    }
+    if (dpc_generation.load(std::memory_order_relaxed) != queued.generation) {
+      return false;
+    }
+    if (tries > kSleepAfter) {
+      xe::threading::Sleep(std::chrono::milliseconds(1));
+    } else if (tries > kYieldAfter) {
+      xe::threading::MaybeYield();
+    }
+  }
+}
+
+void ReleaseDpcCpu(uint32_t cpu) {
+  uint32_t self = xe::threading::current_thread_system_id();
+  dpc_cpu_locks[cpu].owner.compare_exchange_strong(self, 0,
+                                                   std::memory_order_release);
+}
+
+void RunDpc(PPCContext* context, const QueuedDpc& queued) {
+  if (!AcquireDpcCpu(queued)) {
+    return;
+  }
+  uint32_t routine = 0;
+  uint64_t args[4] = {};
+  {
+    std::lock_guard<std::mutex> lock(dpc_queued_mutex);
+    if (dpc_generation.load() == queued.generation &&
+        dpcs_queued.erase(queued.address)) {
+      auto* dpc = kernel_memory()->TranslateVirtual<XDPC*>(queued.address);
+      routine = dpc->routine;
+      args[0] = queued.address;
+      args[1] = dpc->context;
+      args[2] = dpc->arg1;
+      args[3] = dpc->arg2;
+    }
+  }
+  if (routine) {
+    auto* kpcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
+    const uint8_t previous_cpu = kpcr->prcb_data.current_cpu;
+    kpcr->prcb_data.current_cpu = static_cast<uint8_t>(queued.cpu);
+    DPCImpersonationScope dpc_scope{};
+    kernel_state()->BeginDPCImpersonation(context, dpc_scope);
+    dpc_dispatch.in_dpc = true;
+    kernel_state()->processor()->Execute(
+        XThread::GetCurrentThread()->thread_state(), routine, args,
+        xe::countof(args));
+    dpc_dispatch.in_dpc = false;
+    kernel_state()->EndDPCImpersonation(context, dpc_scope);
+    kpcr->prcb_data.current_cpu = previous_cpu;
+  }
+  ReleaseDpcCpu(queued.cpu);
+}
+
+uint32_t InsertDpc(PPCContext* context, uint32_t address, uint32_t arg1,
+                   uint32_t arg2) {
+  auto* kpcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
+  auto* dpc = kernel_memory()->TranslateVirtual<XDPC*>(address);
+  const uint32_t cpu = TitleDpcCpu(dpc, kpcr->prcb_data.current_cpu);
+  const uint32_t generation = dpc_generation.load();
+  {
+    std::lock_guard<std::mutex> lock(dpc_queued_mutex);
+    if (!dpcs_queued.insert(address).second) {
+      return 0;
+    }
+    dpc->arg1 = arg1;
+    dpc->arg2 = arg2;
+  }
+  dpc_dispatch.deferred.push_back({address, cpu, generation});
+  RunDeferredDpcs(context);
+  return 1;
+}
+
 }  // namespace
+
+void RunDeferredDpcs(PPCContext* context) {
+  auto& deferred = dpc_dispatch.deferred;
+  if (deferred.empty() || dpc_dispatch.in_dpc) {
+    return;
+  }
+  auto* kpcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
+  while (!deferred.empty() && kpcr->current_irql < 2) {
+    const QueuedDpc queued = deferred.front();
+    deferred.pop_front();
+    RunDpc(context, queued);
+  }
+}
+
+void ResetDpcs() {
+  std::lock_guard<std::mutex> lock(dpc_queued_mutex);
+  ++dpc_generation;
+  dpcs_queued.clear();
+  for (auto& cpu_lock : dpc_cpu_locks) {
+    cpu_lock.owner = 0;
+  }
+}
 
 bool TitleDpcsRunning() {
   return title_dpcs_enabled.load(std::memory_order_relaxed);
@@ -2056,6 +2215,7 @@ TitleInterruptScope::~TitleInterruptScope() {
 }
 
 void StartTitleDpcs(KernelState* kernel_state) {
+  xam::ResetXboxOriginalCrashCheck();
   {
     auto global_lock = xe::global_critical_region::AcquireDirect();
     title_dpc_queue.clear();
@@ -2065,12 +2225,20 @@ void StartTitleDpcs(KernelState* kernel_state) {
     lock.owner = 0;
   }
   ResetInterruptedUserCode();
+  if (title_dpc_worker && title_dpc_worker_busy) {
+    auto global_lock = xe::global_critical_region::AcquireDirect();
+    ++title_dpc_worker_generation;
+    title_dpc_ready.notify_all();
+    title_dpc_worker->Release();
+    title_dpc_worker = nullptr;
+    title_dpc_worker_busy = false;
+  }
   if (!title_dpc_worker) {
     title_dpc_worker_stop = false;
     title_dpc_worker = new XHostThread(
         kernel_state, 128 * 1024, 0,
-        []() {
-          TitleDpcWorker();
+        [generation = title_dpc_worker_generation.load()]() {
+          TitleDpcWorker(generation);
           return 0;
         },
         kernel_state->GetSystemProcess());
@@ -2117,53 +2285,8 @@ dword_result_t KeInsertQueueDpc_entry(pointer_t<XDPC> dpc, dword_t arg1,
         XThread::GetCurrentThread()->thread_state()->context(),
         dpc.guest_address(), arg1, arg2);
   }
-  uint32_t list_entry_ptr = dpc.guest_address() + 4;
-
-  // Lock dispatcher.
-  auto global_lock = xe::global_critical_region::AcquireDirect();
-  auto dpc_list = kernel_state()->dpc_list();
-
-  // Prep DPC.
-  dpc->arg1 = (uint32_t)arg1;
-  dpc->arg2 = (uint32_t)arg2;
-
-  dpc_list->Insert(list_entry_ptr);
-
-  // Dispatch the DPC inline on the calling thread.  On real hardware DPCs
-  // are deferred to DISPATCH_IRQL on the target processor, but DPC routines
-  // access per-CPU state via r13 (KPCR) so they must run on a thread whose
-  // KPCR is valid for the target CPU.  The calling thread's KPCR satisfies
-  // this for the common case (desired_cpu_number == 0, meaning current CPU).
-  // Inline dispatch also avoids latency issues with shared work queues.
-  uint32_t routine = dpc->routine;
-  if (routine) {
-    auto thread = XThread::GetCurrentThread();
-    if (thread) {
-      auto thread_state = thread->thread_state();
-      auto ppc_context = thread_state->context();
-      auto kpcr = ppc_context->TranslateVirtualGPR<X_KPCR*>(ppc_context->r[13]);
-
-      // If we're already inside a DPC (reentrant KeInsertQueueDpc from a DPC
-      // routine), skip the impersonation — we're already at DISPATCH_IRQL.
-      bool already_in_dpc = kpcr->prcb_data.dpc_active != 0;
-
-      DPCImpersonationScope dpc_scope{};
-      if (!already_in_dpc) {
-        kernel_state()->BeginDPCImpersonation(ppc_context, dpc_scope);
-      }
-
-      uint64_t args[] = {dpc.guest_address(), (uint64_t)dpc->context,
-                         (uint64_t)arg1, (uint64_t)arg2};
-      kernel_state()->processor()->Execute(thread_state, routine, args,
-                                           xe::countof(args));
-
-      if (!already_in_dpc) {
-        kernel_state()->EndDPCImpersonation(ppc_context, dpc_scope);
-      }
-    }
-  }
-
-  return 1;
+  return InsertDpc(XThread::GetCurrentThread()->thread_state()->context(),
+                   dpc.guest_address(), arg1, arg2);
 }
 DECLARE_XBOXKRNL_EXPORT2(KeInsertQueueDpc, kThreading, kImplemented, kSketchy);
 
@@ -2172,18 +2295,8 @@ dword_result_t KeRemoveQueueDpc_entry(pointer_t<XDPC> dpc) {
     auto global_lock = xe::global_critical_region::AcquireDirect();
     return title_dpcs_inserted.erase(dpc.guest_address()) ? 1 : 0;
   }
-  bool result = false;
-
-  uint32_t list_entry_ptr = dpc.guest_address() + 4;
-
-  auto global_lock = xe::global_critical_region::AcquireDirect();
-  auto dpc_list = kernel_state()->dpc_list();
-  if (dpc_list->IsQueued(list_entry_ptr)) {
-    dpc_list->Remove(list_entry_ptr);
-    result = true;
-  }
-
-  return result ? 1 : 0;
+  std::lock_guard<std::mutex> lock(dpc_queued_mutex);
+  return dpcs_queued.erase(dpc.guest_address()) ? 1 : 0;
 }
 DECLARE_XBOXKRNL_EXPORT1(KeRemoveQueueDpc, kThreading, kImplemented);
 
@@ -2437,7 +2550,14 @@ void xeKeInitializeTimerEx(X_KTIMER* timer, uint32_t type, uint32_t proctype,
   timer->header.type =
       type ? TimerSynchronizationObject : TimerNotificationObject;
   timer->header.signal_state = 0;
-  util::XeInitializeListHead(&timer->header.wait_list, context);
+  if (timer->header.wait_list.flink_ptr == kXObjSignature) {
+    if (auto native =
+            XObject::GetNativeObject<XTimer>(context->kernel_state, timer)) {
+      native->Cancel();
+    }
+  } else {
+    util::XeInitializeListHead(&timer->header.wait_list, context);
+  }
   timer->due_time = 0;
   timer->period = 0;
 }
@@ -2456,17 +2576,21 @@ dword_result_t KeSetTimerEx_entry(pointer_t<X_KTIMER> timer, qword_t due_time,
   }
   native->Cancel();
   const uint32_t was_set = timer->header.inserted;
+  const bool rearmed_by_own_dpc =
+      dpc && title_dispatch.dpc_address == dpc.guest_address() &&
+      timer->dpc == dpc.guest_address() && timer->header.signal_state;
   timer->header.inserted = 1;
   timer->header.signal_state = 0;
   timer->due_time = static_cast<uint64_t>(due_time);
   timer->period = static_cast<uint32_t>(period_ms);
   timer->dpc = dpc.guest_address();
-  native->SetTimer(static_cast<int64_t>(static_cast<uint64_t>(due_time)),
-                   period_ms,
-                   [timer_address = timer.guest_address(),
-                    address = dpc.guest_address(), repeats = period_ms != 0]() {
-                     TitleTimerExpired(timer_address, address, repeats);
-                   });
+  native->SetTimer(
+      static_cast<int64_t>(static_cast<uint64_t>(due_time)), period_ms,
+      [timer_address = timer.guest_address(), address = dpc.guest_address(),
+       repeats = period_ms != 0]() {
+        TitleTimerExpired(timer_address, address, repeats);
+      },
+      rearmed_by_own_dpc);
   return was_set;
 }
 DECLARE_XBOXKRNL_EXPORT1(KeSetTimerEx, kThreading, kImplemented);

@@ -1872,6 +1872,12 @@ void X64Backend::InitializeBackendContext(void* ctx) {
 void X64Backend::DeinitializeBackendContext(void* ctx) {
   X64BackendContext* bctx = BackendContextForGuestContext(ctx);
 
+  if ((bctx->flags & (1u << kX64BackendHasReserveBit)) &&
+      bctx->cached_reserve_offset) {
+    reinterpret_cast<std::atomic<uint64_t>*>(bctx->cached_reserve_offset)
+        ->fetch_and(~(uint64_t(1) << (bctx->cached_reserve_bit & 63)));
+    bctx->flags &= ~(1u << kX64BackendHasReserveBit);
+  }
   if (bctx->stackpoints) {
     delete[] bctx->stackpoints;
     bctx->stackpoints = nullptr;
@@ -1883,6 +1889,12 @@ void X64Backend::DeinitializeBackendContext(void* ctx) {
   // InvalidateDynamicCalls walks a registered context's cache under the lock.
   delete[] bctx->dynamic_call_cache;
   bctx->dynamic_call_cache = nullptr;
+}
+
+void X64Backend::ClearReservations() {
+  for (auto& block : reserve_helper_.blocks) {
+    reinterpret_cast<std::atomic<uint64_t>*>(&block)->store(0);
+  }
 }
 
 void X64Backend::InvalidateDynamicCalls(uint32_t start, uint32_t end) {
@@ -2010,6 +2022,7 @@ bool X64Backend::PopulatePseudoStacktrace(GuestPseudoStackTrace* st) {
 uint64_t* X64Backend::GetProfilerRecordForFunction(uint32_t guest_address) {
   // who knows, we might want to compile different versions of a function one
   // day
+  auto global_lock = global_critical_region_.Acquire();
   auto entry = profiler_data_.find(guest_address);
 
   if (entry != profiler_data_.end()) {

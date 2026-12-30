@@ -1110,6 +1110,15 @@ DECLARE_XAM_EXPORT1(XamSwapDisc, kContent, kSketchy);
 // are closed, 2 open, 3 opening, 4 closing. XAM's own tray-change handler
 // (0x816BB4D4) checks for media on 0, 1 and 4, which agrees. Passing the
 // SMC's OPEN (0) through made the dashboard open an open tray.
+static std::atomic<uint32_t> spindle_speed{0};
+
+dword_result_t XamLoaderSetSpindleSpeed_entry(dword_t speed, dword_t unknown) {
+  spindle_speed = speed;
+  XELOGI("XamLoaderSetSpindleSpeed({}, {})", speed.value(), unknown.value());
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamLoaderSetSpindleSpeed, kNone, kSketchy);
+
 dword_result_t XamLoaderGetDvdTrayState_entry() {
   switch (kernel_state()->smc()->GetTrayState()) {
     case X_DVD_TRAY_STATE::OPEN:
@@ -1132,12 +1141,12 @@ void XamLoaderGetMediaInfoEx_entry(lpdword_t media_type, lpdword_t title_id,
   // stable id means a disc is present, 0 means an empty tray.
   uint32_t disc_title_id = 0;
   bool has_disc =
-      kernel_state()->deployment_type_ == XDeploymentType::kOpticalDisc;
-  if (has_disc) {
+      kernel_state()->emulator()->GetInsertedDisc(nullptr, &disc_title_id);
+  if (!has_disc &&
+      kernel_state()->deployment_type_ == XDeploymentType::kOpticalDisc &&
+      !IsSystemTitle(kernel_state()->title_id())) {
+    has_disc = true;
     disc_title_id = kernel_state()->title_id();
-  } else {
-    has_disc =
-        kernel_state()->emulator()->GetInsertedDisc(nullptr, &disc_title_id);
   }
   if (media_type) {
     *media_type = has_disc ? X_DVD_DISC_STATE::XBOX_360_GAME_DISC
@@ -1233,7 +1242,7 @@ dword_result_t xeXamContentLaunchImage(dword_t user_index,
                                std::istreambuf_iterator<char>());
       std::error_code ec;
       if (!target.empty() && std::filesystem::exists(xe::to_path(target), ec)) {
-        XELOGE("XamContentLaunchImage: shortcut {} -> {}",
+        XELOGI("XamContentLaunchImage: shortcut {} -> {}",
                xe::path_to_utf8(host_path), target);
         host_path = xe::to_path(target);
       }
@@ -1269,7 +1278,7 @@ dword_result_t xeXamContentLaunchImage(dword_t user_index,
 
   xam->SaveLoaderData();
 
-  XELOGE("XamContentLaunchImage: host '{}' module '{}'", loader_data.host_path,
+  XELOGI("XamContentLaunchImage: host '{}' module '{}'", loader_data.host_path,
          loader_data.launch_path);
 
   ReloadForLaunch();
@@ -1328,7 +1337,7 @@ dword_result_t XdfLaunchNewImageFromCache_entry(lpstring_t image_ptr,
     loader_data.launch_path.clear();
     loader_data.command_line.clear();
     xam->SaveLoaderData();
-    XELOGE("XdfLaunchNewImageFromCache('{}'): community game '{}' -> {}", image,
+    XELOGI("XdfLaunchNewImageFromCache('{}'): community game '{}' -> {}", image,
            content_data.file_name(), loader_data.host_path);
     ReloadForLaunch();
     return X_E_SUCCESS;

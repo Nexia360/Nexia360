@@ -587,6 +587,20 @@ class Win32Thread : public Win32Handle<Thread> {
     return true;
   }
 
+  bool QuerySuspendedPc(uint64_t* out_pc) override {
+    CONTEXT context;
+    context.ContextFlags = CONTEXT_CONTROL;
+    if (!GetThreadContext(handle_, &context)) {
+      return false;
+    }
+#if XE_ARCH_AMD64
+    *out_pc = context.Rip;
+#else
+    *out_pc = context.Pc;
+#endif
+    return true;
+  }
+
   bool Suspend(uint32_t* out_previous_suspend_count = nullptr) override {
     if (out_previous_suspend_count) {
       *out_previous_suspend_count = 0;

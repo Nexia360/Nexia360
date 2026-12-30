@@ -720,11 +720,13 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
   // kGetTextureComputedLod, kGetTextureWeights.
 
   if (instr.opcode == FetchOpcode::kGetTextureBorderColorFrac) {
-    // TODO(Triang3l): Bind a black texture with a white border to calculate the
-    // border color fraction (in the X component of the result).
-    assert_always();
-    EmitTranslationError("getBCF is unimplemented", false);
-    StoreResult(instr.result, dxbc::Src::LF(0.0f));
+    if (!cvars::texture_border_color_frac ||
+        instr.dimension == xenos::FetchOpDimension::kCube) {
+      StoreResult(instr.result, dxbc::Src::LF(0.0f));
+      return;
+    }
+    TextureBorderColorFrac(instr);
+    StoreResult(instr.result, dxbc::Src::R(system_temp_result_));
     return;
   }
 
@@ -2554,6 +2556,369 @@ void DxbcShaderTranslator::ProcessTextureFetchInstruction(
              dxbc::Src::LF(0.0f));
   }
   StoreResult(instr.result, dxbc::Src::R(system_temp_result_));
+}
+
+void DxbcShaderTranslator::TextureBorderColorFrac(
+    const ParsedTextureFetchInstruction& instr) {
+  using dxbc::Dest;
+  using dxbc::Src;
+  assert_true(instr.dimension != xenos::FetchOpDimension::kCube);
+  const uint32_t tfetch_index = instr.operands[1].storage_index;
+  const uint32_t axis_count = instr.operands[0].component_count;
+  const uint32_t axes = (UINT32_C(1) << axis_count) - 1;
+  const uint32_t xy_axes = axes & 0b0011;
+  const bool has_z = axis_count > 2;
+  const bool unnormalized = instr.attributes.unnormalized_coordinates;
+  const float coordinate_scale = float(1 << 24);
+
+  constexpr uint32_t kTempCount = 21;
+  const uint32_t temps = PushSystemTemp(0, kTempCount);
+  const uint32_t coord = temps;
+  const uint32_t size = temps + 1;
+  const uint32_t clamp = temps + 2;
+  const uint32_t mirror_once = temps + 3;
+  const uint32_t uses_border = temps + 4;
+  const uint32_t linear = temps + 5;
+  const uint32_t coord_fixed = temps + 6;
+  const uint32_t coord_magnitude = temps + 7;
+  const uint32_t coord_texels = temps + 8;
+  const uint32_t filter = temps + 9;
+  const uint32_t lod = temps + 10;
+  const uint32_t level = temps + 11;
+  const uint32_t lanes = temps + 12;
+  const uint32_t axis_size = temps + 13;
+  const uint32_t texel = temps + 14;
+  const uint32_t weight_1 = temps + 15;
+  const uint32_t outside_0 = temps + 16;
+  const uint32_t outside_1 = temps + 17;
+  const uint32_t scratch_a = temps + 18;
+  const uint32_t scratch_b = temps + 19;
+  const uint32_t scratch_c = temps + 20;
+
+  auto word = [&](uint32_t index) {
+    return RequestTextureFetchConstantWord(tfetch_index, index);
+  };
+
+  bool operand_temp_pushed = false;
+  const Src operand = LoadOperand(instr.operands[0], axes, operand_temp_pushed);
+  a_.OpMov(Dest::R(coord, axes), operand);
+  if (operand_temp_pushed) {
+    PopSystemTemp();
+  }
+
+  a_.OpUBFE(Dest::R(coord, 0b1000), Src::LU(2), Src::LU(9), word(5));
+  a_.OpIEq(Dest::R(scratch_a, 0b1000), Src::R(coord, Src::kWWWW),
+           Src::LU(uint32_t(xenos::DataDimension::k1D)));
+  a_.OpIEq(Dest::R(coord, 0b1000), Src::R(coord, Src::kWWWW),
+           Src::LU(uint32_t(xenos::DataDimension::k3D)));
+  a_.OpUBFE(Dest::R(size, axes),
+            Src::LU(xenos::kTexture2DCubeMaxWidthHeightLog2,
+                    xenos::kTexture2DCubeMaxWidthHeightLog2,
+                    xenos::kTexture2DMaxStackDepthLog2, 0),
+            Src::LU(0, xenos::kTexture2DCubeMaxWidthHeightLog2,
+                    xenos::kTexture2DCubeMaxWidthHeightLog2 * 2, 0),
+            word(2));
+  a_.OpUBFE(Dest::R(scratch_a, 0b0001), Src::LU(xenos::kTexture1DMaxWidthLog2),
+            Src::LU(0), word(2));
+  if (xy_axes & 0b0010) {
+    a_.OpMov(Dest::R(scratch_a, 0b0010), Src::LU(0));
+  }
+  a_.OpMovC(Dest::R(size, xy_axes), Src::R(scratch_a, Src::kWWWW),
+            Src::R(scratch_a), Src::R(size));
+  a_.OpUBFE(Dest::R(scratch_a, axes),
+            Src::LU(xenos::kTexture3DMaxWidthHeightLog2,
+                    xenos::kTexture3DMaxWidthHeightLog2,
+                    xenos::kTexture3DMaxDepthLog2, 0),
+            Src::LU(0, xenos::kTexture3DMaxWidthHeightLog2,
+                    xenos::kTexture3DMaxWidthHeightLog2 * 2, 0),
+            word(2));
+  a_.OpMovC(Dest::R(size, axes), Src::R(coord, Src::kWWWW), Src::R(scratch_a),
+            Src::R(size));
+  a_.OpIAdd(Dest::R(size, axes), Src::R(size), Src::LU(1));
+
+  auto load_filter = [&](uint32_t component, xenos::TextureFilter mode,
+                         uint32_t word_index, uint32_t offset, uint32_t count) {
+    const Dest filter_dest(Dest::R(filter, UINT32_C(1) << component));
+    if (mode != xenos::TextureFilter::kUseFetchConst) {
+      a_.OpMov(filter_dest,
+               Src::LU(mode == xenos::TextureFilter::kLinear ? UINT32_MAX : 0));
+      return;
+    }
+    a_.OpUBFE(filter_dest, Src::LU(count), Src::LU(offset), word(word_index));
+    a_.OpIEq(filter_dest, Src::R(filter).Select(component),
+             Src::LU(uint32_t(xenos::TextureFilter::kLinear)));
+  };
+  load_filter(0, instr.attributes.mag_filter, 3, 19, 2);
+  load_filter(1, instr.attributes.min_filter, 3, 21, 2);
+  bool filter_lod_dependent =
+      instr.attributes.mag_filter != instr.attributes.min_filter ||
+      instr.attributes.mag_filter == xenos::TextureFilter::kUseFetchConst;
+  if (has_z) {
+    load_filter(2, instr.attributes.vol_mag_filter, 4, 0, 1);
+    load_filter(3, instr.attributes.vol_min_filter, 4, 1, 1);
+    filter_lod_dependent |=
+        instr.attributes.vol_mag_filter != instr.attributes.vol_min_filter ||
+        instr.attributes.vol_mag_filter == xenos::TextureFilter::kUseFetchConst;
+  }
+  const xenos::TextureFilter mip_filter = instr.attributes.mip_filter;
+
+  if (filter_lod_dependent || mip_filter != xenos::TextureFilter::kBaseMap) {
+    a_.OpIBFE(Dest::R(lod, 0b0001), Src::LU(10), Src::LU(12), word(4));
+    a_.OpIToF(Dest::R(lod, 0b0001), Src::R(lod, Src::kXXXX));
+    a_.OpMul(Dest::R(lod, 0b0001), Src::R(lod, Src::kXXXX),
+             Src::LF(1.0f / 32.0f));
+    if (instr.attributes.use_register_lod) {
+      a_.OpAdd(Dest::R(lod, 0b0001), Src::R(lod, Src::kXXXX),
+               Src::R(system_temp_grad_h_lod_, Src::kWWWW));
+    }
+    if (instr.attributes.lod_bias) {
+      a_.OpAdd(Dest::R(lod, 0b0001), Src::R(lod, Src::kXXXX),
+               Src::LF(instr.attributes.lod_bias));
+    }
+    if (instr.attributes.use_computed_lod &&
+        (is_pixel_shader() || instr.attributes.use_register_gradients)) {
+      if (!unnormalized) {
+        a_.OpUToF(Dest::R(scratch_b, axes), Src::R(size));
+      }
+      a_.OpIBFE(Dest::R(scratch_c, 0b0011), Src::LU(5), Src::LU(22, 27, 0, 0),
+                word(4));
+      a_.OpIToF(Dest::R(scratch_c, 0b0011), Src::R(scratch_c));
+      for (uint32_t i = 0; i < 2; ++i) {
+        const Dest gradient_dest(Dest::R(scratch_a, axes));
+        if (instr.attributes.use_register_gradients) {
+          a_.OpMov(gradient_dest, Src::R(i ? system_temp_grad_v_vfetch_address_
+                                           : system_temp_grad_h_lod_));
+        } else if (i) {
+          a_.OpDerivRTYCoarse(gradient_dest, Src::R(coord));
+        } else {
+          a_.OpDerivRTXCoarse(gradient_dest, Src::R(coord));
+        }
+        if (!unnormalized) {
+          a_.OpMul(gradient_dest, Src::R(scratch_a), Src::R(scratch_b));
+        }
+        const uint32_t direction = 1 + i;
+        const Dest direction_dest(Dest::R(lod, UINT32_C(1) << direction));
+        const Src direction_src(Src::R(lod).Select(direction));
+        if (has_z) {
+          a_.OpMovC(Dest::R(scratch_a, 0b0100), Src::R(coord, Src::kWWWW),
+                    Src::R(scratch_a, Src::kZZZZ), Src::LF(0.0f));
+          a_.OpDP3(direction_dest, Src::R(scratch_a), Src::R(scratch_a));
+        } else if (axis_count > 1) {
+          a_.OpDP2(direction_dest, Src::R(scratch_a), Src::R(scratch_a));
+        } else {
+          a_.OpMul(direction_dest, Src::R(scratch_a, Src::kXXXX),
+                   Src::R(scratch_a, Src::kXXXX));
+        }
+        a_.OpLog(direction_dest, direction_src);
+        a_.OpMAd(direction_dest, direction_src, Src::LF(0.5f),
+                 Src::R(scratch_c).Select(i));
+      }
+      a_.OpMax(Dest::R(lod, 0b0010), Src::R(lod, Src::kYYYY),
+               Src::R(lod, Src::kZZZZ));
+      a_.OpAdd(Dest::R(lod, 0b0001), Src::R(lod, Src::kXXXX),
+               Src::R(lod, Src::kYYYY));
+    }
+  }
+
+  if (filter_lod_dependent) {
+    a_.OpLT(Dest::R(scratch_a, 0b0001), Src::LF(0.0f), Src::R(lod, Src::kXXXX));
+    a_.OpMovC(Dest::R(linear, xy_axes), Src::R(scratch_a, Src::kXXXX),
+              Src::R(filter, Src::kYYYY), Src::R(filter, Src::kXXXX));
+    if (has_z) {
+      a_.OpMovC(Dest::R(linear, 0b0100), Src::R(scratch_a, Src::kXXXX),
+                Src::R(filter, Src::kWWWW), Src::R(filter, Src::kZZZZ));
+    }
+  } else {
+    a_.OpMov(Dest::R(linear, xy_axes), Src::R(filter, Src::kXXXX));
+    if (has_z) {
+      a_.OpMov(Dest::R(linear, 0b0100), Src::R(filter, Src::kZZZZ));
+    }
+  }
+
+  const bool blend_levels = mip_filter == xenos::TextureFilter::kLinear ||
+                            mip_filter == xenos::TextureFilter::kUseFetchConst;
+  a_.OpUBFE(Dest::R(filter, 0b0011), Src::LU(4), Src::LU(2, 6, 0, 0), word(4));
+  a_.OpUMax(Dest::R(filter, 0b0010), Src::R(filter, Src::kXXXX),
+            Src::R(filter, Src::kYYYY));
+  if (mip_filter == xenos::TextureFilter::kBaseMap) {
+    a_.OpMov(Dest::R(level, 0b0001), Src::R(filter, Src::kXXXX));
+  } else {
+    a_.OpUToF(Dest::R(scratch_a, 0b0011), Src::R(filter));
+    a_.OpMax(Dest::R(scratch_a, 0b0001), Src::R(lod, Src::kXXXX),
+             Src::R(scratch_a, Src::kXXXX));
+    a_.OpMin(Dest::R(scratch_a, 0b0001), Src::R(scratch_a, Src::kXXXX),
+             Src::R(scratch_a, Src::kYYYY));
+    if (mip_filter != xenos::TextureFilter::kLinear) {
+      a_.OpAdd(Dest::R(level, 0b0001), Src::R(scratch_a, Src::kXXXX),
+               Src::LF(0.5f));
+      a_.OpRoundNI(Dest::R(level, 0b0001), Src::R(level, Src::kXXXX));
+      a_.OpFToU(Dest::R(level, 0b0001), Src::R(level, Src::kXXXX));
+    }
+    if (blend_levels) {
+      a_.OpRoundNI(Dest::R(scratch_a, 0b0010), Src::R(scratch_a, Src::kXXXX));
+      a_.OpAdd(Dest::R(level, 0b0100), Src::R(scratch_a, Src::kXXXX),
+               -Src::R(scratch_a, Src::kYYYY));
+      a_.OpFToU(Dest::R(scratch_a, 0b0010), Src::R(scratch_a, Src::kYYYY));
+      if (mip_filter == xenos::TextureFilter::kLinear) {
+        a_.OpMov(Dest::R(level, 0b0001), Src::R(scratch_a, Src::kYYYY));
+      } else {
+        a_.OpUBFE(Dest::R(scratch_b, 0b0001), Src::LU(2), Src::LU(23), word(3));
+        a_.OpIEq(Dest::R(scratch_b, 0b0011), Src::R(scratch_b, Src::kXXXX),
+                 Src::LU(uint32_t(xenos::TextureFilter::kLinear),
+                         uint32_t(xenos::TextureFilter::kBaseMap), 0, 0));
+        a_.OpMovC(Dest::R(level, 0b0001), Src::R(scratch_b, Src::kXXXX),
+                  Src::R(scratch_a, Src::kYYYY), Src::R(level, Src::kXXXX));
+        a_.OpMovC(Dest::R(level, 0b0100), Src::R(scratch_b, Src::kXXXX),
+                  Src::R(level, Src::kZZZZ), Src::LF(0.0f));
+        a_.OpMovC(Dest::R(level, 0b0001), Src::R(scratch_b, Src::kYYYY),
+                  Src::R(filter, Src::kXXXX), Src::R(level, Src::kXXXX));
+      }
+      a_.OpIAdd(Dest::R(level, 0b0010), Src::R(level, Src::kXXXX), Src::LU(1));
+      a_.OpUMin(Dest::R(level, 0b0010), Src::R(level, Src::kYYYY),
+                Src::R(filter, Src::kYYYY));
+    }
+  }
+
+  a_.OpUBFE(Dest::R(clamp, axes), Src::LU(3), Src::LU(10, 13, 16, 0), word(0));
+  a_.OpAnd(Dest::R(mirror_once, axes), Src::R(clamp), Src::LU(0b101));
+  a_.OpIEq(Dest::R(mirror_once, axes), Src::R(mirror_once), Src::LU(0b101));
+  a_.OpUGE(Dest::R(uses_border, axes), Src::R(clamp), Src::LU(4));
+  a_.OpAnd(Dest::R(uses_border, axes), Src::R(uses_border), Src::R(linear));
+  a_.OpUGE(Dest::R(scratch_a, axes), Src::R(clamp), Src::LU(6));
+  a_.OpOr(Dest::R(uses_border, axes), Src::R(uses_border), Src::R(scratch_a));
+
+  a_.OpMax(Dest::R(coord_fixed, axes), Src::R(coord), Src::LF(-1.5f));
+  a_.OpMin(Dest::R(coord_fixed, axes), Src::R(coord_fixed), Src::LF(1.5f));
+  a_.OpMul(Dest::R(coord_fixed, axes), Src::R(coord_fixed),
+           Src::LF(coordinate_scale));
+  a_.OpFToI(Dest::R(coord_fixed, axes), Src::R(coord_fixed));
+  a_.OpIMax(Dest::R(coord_magnitude, axes), Src::R(coord_fixed),
+            -Src::R(coord_fixed));
+  a_.OpILT(Dest::R(coord_fixed, axes), Src::R(coord_fixed), Src::LI(0));
+  if (unnormalized) {
+    a_.OpMax(Dest::R(coord_texels, axes), Src::R(coord),
+             Src::LF(-1.5f * coordinate_scale));
+    a_.OpMin(Dest::R(coord_texels, axes), Src::R(coord_texels),
+             Src::LF(1.5f * coordinate_scale));
+    a_.OpMul(Dest::R(coord_texels, axes), Src::R(coord_texels), Src::LF(64.0f));
+    a_.OpFToI(Dest::R(coord_texels, axes), Src::R(coord_texels));
+  }
+
+  const int32_t offsets[3] = {int32_t(instr.attributes.offset_x * 64.0f),
+                              int32_t(instr.attributes.offset_y * 64.0f),
+                              int32_t(instr.attributes.offset_z * 64.0f)};
+  for (uint32_t i = 0; i < (blend_levels ? 2u : 1u); ++i) {
+    a_.OpUShR(Dest::R(axis_size, axes), Src::R(size), Src::R(level).Select(i));
+    a_.OpUMax(Dest::R(axis_size, axes), Src::R(axis_size), Src::LU(1));
+    if (has_z) {
+      a_.OpMovC(Dest::R(axis_size, 0b0100), Src::R(coord, Src::kWWWW),
+                Src::R(axis_size, Src::kZZZZ), Src::R(size, Src::kZZZZ));
+    }
+
+    a_.OpUMul(Dest::R(scratch_a, axes), Dest::R(scratch_b, axes),
+              Src::R(coord_magnitude), Src::R(axis_size));
+    a_.OpIShL(Dest::R(scratch_a, axes), Src::R(scratch_a), Src::LU(14));
+    a_.OpUShR(Dest::R(scratch_b, axes), Src::R(scratch_b), Src::LU(18));
+    a_.OpOr(Dest::R(texel, axes), Src::R(scratch_a), Src::R(scratch_b));
+    a_.OpIAdd(Dest::R(scratch_a, axes), -Src::R(texel), Src::LI(0));
+    a_.OpMovC(Dest::R(texel, axes), Src::R(coord_fixed), Src::R(scratch_a),
+              Src::R(texel));
+    if (unnormalized) {
+      a_.OpMovC(Dest::R(texel, axes), Src::R(mirror_once), Src::R(texel),
+                Src::R(coord_texels));
+    }
+    if (offsets[0] || (axis_count > 1 && offsets[1]) || (has_z && offsets[2])) {
+      a_.OpIAdd(Dest::R(texel, axes), Src::R(texel),
+                Src::LI(offsets[0], offsets[1], offsets[2], 0));
+    }
+
+    a_.OpIShL(Dest::R(scratch_b, axes), Src::R(axis_size), Src::LU(6));
+    a_.OpIMax(Dest::R(scratch_a, axes), Src::R(texel), Src::LI(0));
+    a_.OpIMin(Dest::R(scratch_a, axes), Src::R(scratch_a), Src::R(scratch_b));
+    a_.OpIEq(Dest::R(scratch_c, axes), Src::R(clamp),
+             Src::LU(uint32_t(xenos::ClampMode::kClampToHalfway)));
+    a_.OpMovC(Dest::R(texel, axes), Src::R(scratch_c), Src::R(scratch_a),
+              Src::R(texel));
+    a_.OpIMax(Dest::R(scratch_a, axes), Src::R(texel), -Src::R(texel));
+    a_.OpIMin(Dest::R(scratch_a, axes), Src::R(scratch_a), Src::R(scratch_b));
+    a_.OpIEq(Dest::R(scratch_c, axes), Src::R(clamp),
+             Src::LU(uint32_t(xenos::ClampMode::kMirrorClampToHalfway)));
+    a_.OpMovC(Dest::R(texel, axes), Src::R(scratch_c), Src::R(scratch_a),
+              Src::R(texel));
+
+    a_.OpAnd(Dest::R(scratch_a, axes), Src::R(linear), Src::LI(-32));
+    a_.OpIAdd(Dest::R(texel, axes), Src::R(texel), Src::R(scratch_a));
+    a_.OpAnd(Dest::R(weight_1, axes), Src::R(texel), Src::LU(63));
+    a_.OpAnd(Dest::R(weight_1, axes), Src::R(weight_1), Src::R(linear));
+    a_.OpIBFE(Dest::R(texel, axes), Src::LU(26), Src::LU(6), Src::R(texel));
+    for (uint32_t j = 0; j < 2; ++j) {
+      const uint32_t outside = j ? outside_1 : outside_0;
+      if (j) {
+        a_.OpIAdd(Dest::R(texel, axes), Src::R(texel), Src::LI(1));
+      }
+      a_.OpILT(Dest::R(scratch_a, axes), Src::R(texel), Src::LI(0));
+      a_.OpXOr(Dest::R(scratch_a, axes), Src::R(texel), Src::R(scratch_a));
+      a_.OpMovC(Dest::R(scratch_a, axes), Src::R(mirror_once),
+                Src::R(scratch_a), Src::R(texel));
+      a_.OpUGE(Dest::R(outside, axes), Src::R(scratch_a), Src::R(axis_size));
+      a_.OpAnd(Dest::R(outside, axes), Src::R(outside), Src::R(uses_border));
+    }
+
+    a_.OpIAdd(Dest::R(scratch_c, axes), Src::LI(64), -Src::R(weight_1));
+    a_.OpMovC(Dest::R(scratch_a, xy_axes), Src::R(outside_0), Src::LU(0),
+              Src::R(scratch_c));
+    a_.OpMovC(Dest::R(scratch_b, xy_axes), Src::R(outside_1), Src::LU(0),
+              Src::R(weight_1));
+    a_.OpIAdd(Dest::R(scratch_a, xy_axes), Src::R(scratch_a),
+              Src::R(scratch_b));
+    a_.OpUMul(Dest::Null(), Dest::R(scratch_a, 0b0001),
+              Src::R(scratch_a, Src::kXXXX),
+              axis_count > 1 ? Src::R(scratch_a, Src::kYYYY) : Src::LU(64));
+    a_.OpIAdd(Dest::R(scratch_a, 0b0001), Src::LI(4096),
+              -Src::R(scratch_a, Src::kXXXX));
+    a_.OpUMul(Dest::Null(), Dest::R(scratch_a, 0b0001),
+              Src::R(scratch_a, Src::kXXXX), Src::LU(255));
+    const uint32_t lanes_shift = i * 2;
+    const uint32_t lanes_mask = UINT32_C(0b0011) << lanes_shift;
+    a_.OpUShR(Dest::R(lanes, lanes_mask), Src::R(scratch_a, Src::kXXXX),
+              Src::LU(8, 4, 8, 4));
+    a_.OpIShL(Dest::R(lanes, UINT32_C(1) << lanes_shift),
+              Src::R(lanes).Select(lanes_shift), Src::LU(4));
+    if (has_z) {
+      a_.OpMovC(Dest::R(scratch_a, lanes_mask), Src::R(outside_0, Src::kZZZZ),
+                Src::LU(255 << 8), Src::R(lanes));
+      a_.OpUMul(Dest::Null(), Dest::R(scratch_a, lanes_mask), Src::R(scratch_a),
+                Src::R(scratch_c, Src::kZZZZ));
+      a_.OpMovC(Dest::R(lanes, lanes_mask), Src::R(outside_1, Src::kZZZZ),
+                Src::LU(255 << 8), Src::R(lanes));
+      a_.OpUMAd(Dest::R(lanes, lanes_mask), Src::R(lanes),
+                Src::R(weight_1, Src::kZZZZ), Src::R(scratch_a));
+      a_.OpUShR(Dest::R(lanes, lanes_mask), Src::R(lanes), Src::LU(6));
+    }
+  }
+
+  if (blend_levels) {
+    a_.OpUToF(Dest::R(lanes), Src::R(lanes));
+    a_.OpAdd(Dest::R(scratch_a, 0b0001), Src::LF(1.0f),
+             -Src::R(level, Src::kZZZZ));
+    a_.OpMul(Dest::R(lanes, 0b0011), Src::R(lanes),
+             Src::R(scratch_a, Src::kXXXX));
+    a_.OpMAd(Dest::R(lanes, 0b0011), Src::R(lanes, 0b11101110),
+             Src::R(level, Src::kZZZZ), Src::R(lanes));
+    a_.OpFToU(Dest::R(lanes, 0b0011), Src::R(lanes));
+  }
+
+  a_.OpUShR(Dest::R(scratch_a, 0b0011), Src::R(lanes), Src::LU(15));
+  a_.OpIShL(Dest::R(scratch_a, 0b0011), Src::R(scratch_a), Src::LU(7));
+  a_.OpIAdd(Dest::R(scratch_a, 0b0011), Src::R(scratch_a), Src::LU(128));
+  a_.OpUMAd(Dest::R(lanes, 0b0011), Src::R(lanes), Src::LU(257),
+            Src::R(scratch_a));
+  a_.OpUShR(Dest::R(lanes, 0b0011), Src::R(lanes), Src::LU(8));
+  a_.OpUToF(Dest::R(lanes, 0b0011), Src::R(lanes));
+  a_.OpMul(Dest::R(system_temp_result_), Src::R(lanes, 0b01010100),
+           Src::LF(1.0f / 65536.0f));
+
+  PopSystemTemp(kTempCount);
 }
 
 }  // namespace gpu

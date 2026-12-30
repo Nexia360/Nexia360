@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 
 #include "xenia/cpu/function.h"
 
@@ -39,6 +40,10 @@ class CodeCache {
   virtual void MarkReserved() {}
   virtual size_t Flush() { return 0; }
   virtual void ResetIndirections(uint32_t, uint32_t) {}
+  virtual void ForgetFunctions(
+      const std::unordered_set<const GuestFunction*>& functions) {}
+  virtual void LockForSuspend() {}
+  virtual void UnlockForSuspend() {}
 };
 
 }  // namespace backend

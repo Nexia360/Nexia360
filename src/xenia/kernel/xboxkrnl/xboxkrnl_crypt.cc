@@ -16,7 +16,10 @@
 
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
+#include "xenia/cpu/xex_module.h"
+#include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 
@@ -1324,6 +1327,39 @@ void XeCryptHmacMd5_entry(lpvoid_t key, dword_t key_size_in, lpvoid_t inp_1,
               out.as<uint8_t*>());
 }
 DECLARE_XBOXKRNL_EXPORT1(XeCryptHmacMd5, kNone, kImplemented);
+
+void XexTransformImageKey_entry(lpvoid_t security_info, dword_t size) {}
+DECLARE_XBOXKRNL_EXPORT1(XexTransformImageKey, kNone, kStub);
+
+dword_result_t XeKeysGetMediaID_entry(lpvoid_t media_id, dword_t unknown) {
+  if (!media_id) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  uint8_t id[16] = {};
+  bool found = kernel_state()->emulator()->GetInsertedDiscMediaId(id);
+  if (!found &&
+      kernel_state()->deployment_type_ == XDeploymentType::kOpticalDisc) {
+    auto module = kernel_state()->GetExecutableModule();
+    const xex2_header* header = module && module->xex_module()
+                                    ? module->xex_module()->xex_header()
+                                    : nullptr;
+    if (header && header->magic == xe::cpu::kXEX2Signature &&
+        uint64_t(header->security_offset) +
+                offsetof(xex2_security_info, xgd2_media_id) + sizeof(id) <=
+            header->header_size) {
+      const auto* security = reinterpret_cast<const xex2_security_info*>(
+          reinterpret_cast<const uint8_t*>(header) + header->security_offset);
+      std::memcpy(id, security->xgd2_media_id, sizeof(id));
+      found = true;
+    }
+  }
+  if (!found) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  std::memcpy(media_id.as<uint8_t*>(), id, sizeof(id));
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysGetMediaID, kNone, kSketchy);
 
 dword_result_t XeKeysGetKeyProperties_entry(dword_t key) {
   if (X_Key_Properties.contains(key)) {

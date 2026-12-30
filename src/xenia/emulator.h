@@ -10,6 +10,7 @@
 #ifndef XENIA_EMULATOR_H_
 #define XENIA_EMULATOR_H_
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -412,6 +413,7 @@ class Emulator {
   // when `title_id` is that disc's. The dashboard asks Live for its disc tile
   // art; this is what answers it (xam_xhttp.cc).
   bool GetInsertedDiscImage(uint32_t title_id, std::vector<uint8_t>* png);
+  bool GetInsertedDiscMediaId(uint8_t* media_id);
 
   void WaitUntilExit();
 
@@ -517,6 +519,8 @@ class Emulator {
   std::filesystem::path inserted_disc_path_;
   uint32_t inserted_disc_title_id_ = 0;
   std::vector<uint8_t> inserted_disc_image_;
+  std::array<uint8_t, 16> inserted_disc_media_id_ = {};
+  bool inserted_disc_has_media_id_ = false;
   std::vector<uint8_t> ReadDiscTitleImage(vfs::Device* device,
                                           uint32_t title_id);
   std::atomic<bool> disc_picker_open_{false};

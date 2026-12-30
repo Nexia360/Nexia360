@@ -2717,10 +2717,27 @@ uint32_t BaseHeap::ReleaseUnmarked(
     auto global_lock = global_critical_region_.Acquire();
     const uint32_t total = uint32_t(page_table_.size());
     uint32_t page = 0;
+    uint32_t orphans = 0;
     while (page < total) {
       const PageEntry entry = page_table_[page];
       if (!entry.state || entry.base_address != page ||
           !entry.region_page_count) {
+        if (entry.state && !entry.system) {
+          const uint64_t low =
+              uint64_t(heap_base_) + uint64_t(page) * page_size_;
+          bool kept = false;
+          for (const auto& range : keep) {
+            if (low < range.second && range.first < low + page_size_) {
+              kept = true;
+              break;
+            }
+          }
+          if (!kept) {
+            page_table_[page].qword = 0;
+            ++unreserved_page_count_;
+            ++orphans;
+          }
+        }
         ++page;
         continue;
       }
@@ -2758,6 +2775,11 @@ uint32_t BaseHeap::ReleaseUnmarked(
         regions.emplace_back(uint32_t(low), uint32_t(high - low));
       }
       page += region_pages;
+    }
+    if (orphans) {
+      RebuildFreeBlocks();
+      XELOGI("ReleaseUnmarked: reclaimed {} page(s) with no owning region",
+             orphans);
     }
   }
   for (const auto& [base, size] : regions) {
@@ -2897,8 +2919,8 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size,
   uint32_t page_count = get_page_count(size, page_size_);
   uint32_t start_page_number = (base_address - heap_base_) / page_size_;
   uint32_t end_page_number = start_page_number + page_count - 1;
-  if (start_page_number >= page_table_.size() ||
-      end_page_number > page_table_.size()) {
+  if (!page_count || start_page_number >= page_table_.size() ||
+      end_page_number >= page_table_.size()) {
     XELOGE("BaseHeap::AllocFixed passed out of range address range");
     return false;
   }
@@ -2909,24 +2931,45 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size,
   // - If we are committing it's ok for pages within the range to already be
   //   committed.
   const bool is_pure_reserve = allocation_type == kMemoryAllocationReserve;
+  bool any_free = false;
+  bool any_reserved = false;
+  bool one_region = true;
+  uint32_t owner_base = UINT32_MAX;
   for (uint32_t page_number = start_page_number; page_number <= end_page_number;
        ++page_number) {
-    uint32_t state = page_table_[page_number].state;
-    if ((allocation_type == kMemoryAllocationReserve) && state) {
-      // Already reserved.
-      XELOGE(
-          "BaseHeap::AllocFixed attempting to reserve an already reserved "
-          "range");
+    const auto& page_entry = page_table_[page_number];
+    if (!page_entry.state) {
+      any_free = true;
+      continue;
+    }
+    any_reserved = true;
+    if (owner_base == UINT32_MAX) {
+      owner_base = page_entry.base_address;
+    } else if (owner_base != page_entry.base_address) {
+      one_region = false;
+    }
+  }
+  if (is_pure_reserve && any_reserved) {
+    // Already reserved.
+    XELOGE(
+        "BaseHeap::AllocFixed attempting to reserve an already reserved "
+        "range");
+    return false;
+  }
+  if (!is_pure_reserve && any_reserved) {
+    if (any_free || !one_region) {
+      XELOGW(
+          "BaseHeap::AllocFixed({:08X}, {:X}, type {:X}) overlaps memory "
+          "already in use, refused",
+          base_address, size, allocation_type);
       return false;
     }
-    if ((allocation_type == kMemoryAllocationCommit) &&
-        !(state & kMemoryAllocationReserve)) {
-      // Attempting a commit-only op on an unreserved page.
-      // This may be OK.
-      XELOGW("BaseHeap::AllocFixed attempting commit on unreserved page");
-      allocation_type |= kMemoryAllocationReserve;
-      break;
-    }
+    allocation_type &= ~kMemoryAllocationReserve;
+  } else if (allocation_type == kMemoryAllocationCommit) {
+    // Attempting a commit-only op on an unreserved page.
+    // This may be OK.
+    XELOGW("BaseHeap::AllocFixed attempting commit on unreserved page");
+    allocation_type |= kMemoryAllocationReserve;
   }
 
   // Allocate from host.
@@ -3191,6 +3234,9 @@ bool BaseHeap::AllocSystemHeap(uint32_t size, uint32_t alignment,
 
 bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
   uint32_t page_count = get_page_count(size, page_size_);
+  if (!page_count) {
+    return true;
+  }
   uint32_t start_page_number = (address - heap_base_) / page_size_;
   uint32_t end_page_number = start_page_number + page_count - 1;
   start_page_number =
@@ -3232,7 +3278,14 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
 
   // Given address must be a region base address.
   uint32_t base_page_number = (base_address - heap_base_) / page_size_;
+  if (base_page_number >= page_table_.size()) {
+    return false;
+  }
   auto base_page_entry = page_table_[base_page_number];
+  if (!base_page_entry.state || !base_page_entry.region_page_count) {
+    XELOGW("BaseHeap::Release({:08X}) failed: not allocated", base_address);
+    return false;
+  }
   if (base_page_entry.base_address != base_page_number) {
     XELOGE(
         "BaseHeap::Release({:08X}) failed: not a region start. heap {:08X} "
@@ -3837,11 +3890,13 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
     return false;
   }
 
+  const bool result = BaseHeap::Decommit(address, size);
+
   // Not caring about the contents anymore.
   TriggerCallbacks(std::move(global_lock), address, size, true, true, true,
                    true);
 
-  return BaseHeap::Decommit(address, size);
+  return result;
 }
 
 bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
@@ -3862,12 +3917,14 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // in Alloc instead, Alloc won't be aware of callbacks enabled in other heaps,
   // thus callback handlers will keep considering this range valid forever.
   uint32_t region_size;
-  if (QuerySize(base_address, &region_size)) {
+  const bool sized = QuerySize(base_address, &region_size);
+  const bool result = BaseHeap::Release(base_address, out_region_size);
+  if (sized) {
     TriggerCallbacks(std::move(global_lock), base_address, region_size, true,
                      true, true, true);
   }
 
-  return BaseHeap::Release(base_address, out_region_size);
+  return result;
 }
 
 bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,

@@ -69,10 +69,15 @@ bool FriendsManager::AddFriend(const uint64_t xuid, const uint64_t friend_xuid,
 
   X_ONLINE_FRIEND peer = {.xuid = friend_xuid};
 
-  const std::string default_gamertag =
-      fmt::format("Friend {}", user->friends_.size() + 1);
+  std::string gamertag;
+  if (friends_db_ && friends_db_->is_open()) {
+    gamertag = friends_db_->GetKnownGamertag(user->xuid(), friend_xuid);
+  }
+  if (gamertag.empty()) {
+    gamertag = "Nexia User";
+  }
 
-  xe::string_util::copy_truncating(peer.Gamertag, default_gamertag.c_str(),
+  xe::string_util::copy_truncating(peer.Gamertag, gamertag.c_str(),
                                    xe::countof(peer.Gamertag));
 
   {
@@ -125,7 +130,14 @@ bool FriendsManager::UpdateFriend(const uint64_t xuid,
     return false;
   }
 
+  char known_gamertag[sizeof(it->Gamertag)];
+  std::memcpy(known_gamertag, it->Gamertag, sizeof(known_gamertag));
+
   *it = update_friend;
+
+  if (!it->Gamertag[0]) {
+    std::memcpy(it->Gamertag, known_gamertag, sizeof(known_gamertag));
+  }
 
   // Persist the name alongside the picture the cache already keeps. Without
   // this a friends list rendered from the database - which is what happens
@@ -147,6 +159,19 @@ bool FriendsManager::UpdateFriend(const uint64_t xuid,
   }
 
   return true;
+}
+
+bool FriendsManager::NameFriend(const uint64_t xuid, const uint64_t friend_xuid,
+                                const std::string& gamertag) const {
+  auto peer = GetFriend(xuid, friend_xuid);
+  if (!peer.has_value() || gamertag.empty()) {
+    return false;
+  }
+
+  std::memset(peer->Gamertag, 0, sizeof(peer->Gamertag));
+  xe::string_util::copy_truncating(peer->Gamertag, gamertag.c_str(),
+                                   xe::countof(peer->Gamertag));
+  return UpdateFriend(xuid, *peer);
 }
 
 bool FriendsManager::RemoveFriend(const uint64_t xuid,

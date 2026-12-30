@@ -275,7 +275,7 @@ dword_result_t NtSetInformationFile_entry(
 
       file->entry()->SetForDeletion(static_cast<bool>(info->delete_file));
       out_length = 0;
-      XELOGE("[vfs-delete] NtSetInformationFile delete-on-close {} for {}",
+      XELOGI("[vfs-delete] NtSetInformationFile delete-on-close {} for {}",
              delete_on_close, file->path());
       break;
     }

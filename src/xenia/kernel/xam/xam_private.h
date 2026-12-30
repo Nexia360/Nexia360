@@ -47,6 +47,10 @@ void ResetVoiceCapture();
 // been called, BEFORE it reads the parameters, so without this the first title
 // to start networking configures it for every title after it.
 void ResetXnetState();
+void ResetXHttpState();
+
+void ResetXboxOriginalCrashCheck();
+void CheckXboxOriginalCrash();
 
 // Around a change to a title's content: the running dashboard is told which
 // records came and went, through its XamContentRegisterChangeCallback.

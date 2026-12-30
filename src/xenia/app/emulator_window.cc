@@ -385,7 +385,7 @@ void EmulatorWindow::OnEmulatorInitialized() {
   }
 
   if (IsUseNexusForGameBarEnabled()) {
-    XELOGE(
+    XELOGI(
         "Xbox Gamebar Enabled, using BACK button instead of GUIDE for "
         "controller hotkeys!!!");
   }
@@ -4083,7 +4083,7 @@ void PrepareDashboard() {
           dashboard, kernel::xam::xui::DefaultAssetDirectory(), false)
           .text;
   if (!report.empty()) {
-    XELOGE("{}", report);
+    XELOGI("{}", report);
   }
 }
 
@@ -4407,7 +4407,7 @@ void RunXnaSetup(std::shared_ptr<XnaSetupState> state, Emulator* emulator) {
 
   {
     std::lock_guard<std::mutex> lock(state->mutex);
-    XELOGE("Setup XNA:\n{}", state->report);
+    XELOGI("Setup XNA:\n{}", state->report);
   }
   state->finished.store(true);
 }
@@ -4700,7 +4700,7 @@ void RunXboxCompatSetup(std::shared_ptr<XnaSetupState> state,
   std::filesystem::remove_all(work, ec);
   {
     std::lock_guard<std::mutex> lock(state->mutex);
-    XELOGE("Xbox Compat Setup:\n{}", state->report);
+    XELOGI("Xbox Compat Setup:\n{}", state->report);
   }
   state->finished.store(true);
 }

@@ -1069,7 +1069,7 @@ void LaunchDashboardPage(const std::string& launch_path,
   auto& loader_data = xam->loader_data();
 
   if (kernel_state()->title_id() == kDashboardID) {
-    XELOGE("XamLoaderLaunchTitle: the dashboard goes to '{}'", page);
+    XELOGI("XamLoaderLaunchTitle: the dashboard goes to '{}'", page);
     loader_data.launch_data = BuildNavigateLaunchData(page, 0);
     kernel_state()->BroadcastNotification(
         kXNotificationSystemStorageDevicesChanged, 0);
@@ -1100,7 +1100,7 @@ void LaunchDashboardPage(const std::string& launch_path,
     loader_data.launch_data = BuildNavigateLaunchData(page, 0);
   }
   loader_data.command_line.clear();
-  XELOGE(
+  XELOGI(
       "XamLoaderLaunchTitle: back to the dashboard at {} for '{}' ({} record, "
       "command {:02X})",
       loader_data.host_path, page, returned ? "its own" : "new",
@@ -1108,6 +1108,109 @@ void LaunchDashboardPage(const std::string& launch_path,
   xam->SaveLoaderData();
   ReloadForLaunch();
 }
+
+void ShowXboxOriginalError(const std::string& reason) {
+  XELOGE("Original Xbox: {}", reason);
+  auto* emulator = kernel_state()->emulator();
+  auto* display_window = emulator->display_window();
+  if (!display_window) {
+    return;
+  }
+  display_window->app_context().CallInUIThread(
+      [drawer = emulator->imgui_drawer(), reason]() {
+        new xe::ui::HostNotificationWindow(drawer, "Original Xbox", reason, 0);
+      });
+}
+
+}  // namespace
+
+static std::atomic<uint32_t> xbox_stop_code_address{0};
+static std::atomic<bool> xbox_crash_check_done{false};
+
+void ResetXboxOriginalCrashCheck() {
+  xbox_stop_code_address = 0;
+  xbox_crash_check_done = false;
+}
+
+static uint32_t FindXboxStopCode() {
+  constexpr uint8_t kStopCall[] = {0x0F, 0x3F, 0x06, 0x80};
+  auto module = kernel_state()->GetExecutableModule();
+  if (!module || !module->xex_module()) {
+    return 0;
+  }
+  const uint32_t size = module->xex_module()->image_size();
+  const uint8_t* image = kernel_memory()->TranslateVirtual<const uint8_t*>(
+      module->xex_module()->base_address());
+  const uint8_t* end = image + size;
+  for (const uint8_t* at = image + 6; at < end; ++at) {
+    at = std::search(at, end, std::begin(kStopCall), std::end(kStopCall));
+    if (at == end) {
+      break;
+    }
+    if (at[-6] == 0x8D && at[-5] == 0x05) {
+      return xe::load<uint32_t>(at - 4);
+    }
+  }
+  return 0;
+}
+
+static void SaveXboxMemory(uint32_t physical_base) {
+  constexpr uint32_t kXboxMemorySize = 0x04000000;
+  constexpr uint32_t kPageSize = 0x1000;
+  const auto path =
+      kernel_state()->emulator()->storage_root() / "xbox_crash.bin";
+  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  auto* heap = kernel_memory()->GetPhysicalHeap();
+  const std::vector<char> missing(kPageSize);
+  for (uint32_t offset = 0; offset < kXboxMemorySize; offset += kPageSize) {
+    uint32_t protect = 0;
+    const bool readable =
+        heap->QueryProtect(physical_base + offset, &protect) &&
+        (protect & kMemoryProtectRead);
+    file.write(readable ? kernel_memory()->TranslatePhysical<const char*>(
+                              physical_base + offset)
+                        : missing.data(),
+               kPageSize);
+  }
+  XELOGI("Original Xbox: memory saved to {}", xe::path_to_utf8(path));
+}
+
+void CheckXboxOriginalCrash() {
+  constexpr uint32_t kXboxMemory = 0x10000000;
+  if (xbox_crash_check_done || kernel_state()->title_id() != kXefuID) {
+    return;
+  }
+  if (!xbox_stop_code_address) {
+    xbox_stop_code_address = FindXboxStopCode();
+    if (!xbox_stop_code_address) {
+      xbox_crash_check_done = true;
+      XELOGE("Original Xbox: crashes in this game can't be reported");
+      return;
+    }
+  }
+  const uint32_t physical = kXboxMemory + (xbox_stop_code_address & 0x03FFFFFF);
+  uint32_t protect = 0;
+  if (!kernel_memory()->GetPhysicalHeap()->QueryProtect(physical, &protect) ||
+      !(protect & kMemoryProtectRead)) {
+    return;
+  }
+  const uint8_t* stop = kernel_memory()->TranslatePhysical(physical);
+  if (!xe::load<uint32_t>(stop)) {
+    return;
+  }
+  xbox_crash_check_done = true;
+  XELOGE("Original Xbox: stop {:08X} ({:08X}, {:08X}, {:08X}, {:08X})",
+         xe::load<uint32_t>(stop), xe::load<uint32_t>(stop + 4),
+         xe::load<uint32_t>(stop + 8), xe::load<uint32_t>(stop + 12),
+         xe::load<uint32_t>(stop + 16));
+  ShowXboxOriginalError(fmt::format("The game crashed (stop code {:02X}).",
+                                    xe::load<uint32_t>(stop)));
+  if (logging::ShouldLog(LogLevel::Info)) {
+    SaveXboxMemory(kXboxMemory);
+  }
+}
+
+namespace {
 
 void ReportXboxOriginalError(uint32_t code) {
   std::string reason;
@@ -1121,16 +1224,7 @@ void ReportXboxOriginalError(uint32_t code) {
           fmt::format("The original Xbox emulator stopped (error {}).", code);
       break;
   }
-  XELOGE("Original Xbox: {}", reason);
-  auto* emulator = kernel_state()->emulator();
-  auto* display_window = emulator->display_window();
-  if (!display_window) {
-    return;
-  }
-  display_window->app_context().CallInUIThread(
-      [drawer = emulator->imgui_drawer(), reason]() {
-        new xe::ui::HostNotificationWindow(drawer, "Original Xbox", reason, 0);
-      });
+  ShowXboxOriginalError(reason);
 }
 
 void LaunchTitle(const std::string& launch_path, const std::string& mount_path,
@@ -1193,7 +1287,7 @@ void LaunchTitle(const std::string& launch_path, const std::string& mount_path,
     inner = xe::path_to_utf8(host_path.filename());
   }
 
-  XELOGE(
+  XELOGI(
       "XamLoaderLaunchTitle: '{}' mount '{}' cmd '{}' flags {:08X} -> host "
       "'{}' module '{}'",
       launch_path, mount_path, cmd_line, flags, host, inner);
@@ -1862,9 +1956,7 @@ std::string DashChannelPackageRedirect(const std::string& guest_path) {
   auto* file_system = kernel_state()->file_system();
   const std::string resolved =
       file_system ? ResolveHubModule(file_system, hub_package) : std::string();
-  // Error level: which channel package the dash opened, and from where, is
-  // the whole story when a channel fails to appear.
-  XELOGE("Dash channel package '{}' -> {}", guest_path,
+  XELOGI("Dash channel package '{}' -> {}", guest_path,
          resolved.empty() ? std::string("not available") : resolved);
   return resolved;
 }
@@ -1903,16 +1995,14 @@ dword_result_t XdfLoadXex_entry(lpstring_t name, lpdword_t unk2, dword_t unk3,
     resolved = ResolveHubModule(file_system, hub_module);
   }
   if (resolved.empty()) {
-    // At error level on purpose: which module the dashboard wanted is the
-    // whole content of this failure, and the default log_level is 0.
-    XELOGE("XdfLoadXex('{}', flags {:X}): no such module", module_name,
+    XELOGI("XdfLoadXex('{}', flags {:X}): no such module", module_name,
            flags.value());
     return X_HRESULT_FROM_WIN32(X_ERROR_FILE_NOT_FOUND);
   }
 
   if (auto existing = kernel_state()->GetModule(module_name)) {
     *hmodule_ptr = existing->hmodule_ptr();
-    XELOGE("XdfLoadXex('{}') -> already loaded, {:08X}", module_name,
+    XELOGI("XdfLoadXex('{}') -> already loaded, {:08X}", module_name,
            existing->hmodule_ptr());
     return X_E_SUCCESS;
   }
@@ -1934,7 +2024,7 @@ dword_result_t XdfLoadXex_entry(lpstring_t name, lpdword_t unk2, dword_t unk3,
   // In the loader list, as XexLoadImage does, so teardown can drop it.
   kernel_state()->RetainLoaderModule(module);
   *hmodule_ptr = module->hmodule_ptr();
-  XELOGE("XdfLoadXex('{}') -> {}, {:08X}", module_name, resolved,
+  XELOGI("XdfLoadXex('{}') -> {}, {:08X}", module_name, resolved,
          module->hmodule_ptr());
   return X_E_SUCCESS;
 }
@@ -1973,11 +2063,11 @@ dword_result_t XdfGetExpectedDownloadSize_entry(lpstring_t name,
   std::error_code ec;
   const uint64_t size = file.empty() ? 0 : std::filesystem::file_size(file, ec);
   if (file.empty() || ec || size > 0xFFFFFFFFull) {
-    XELOGE("XdfGetExpectedDownloadSize('{}'): not on the hub", item_name);
+    XELOGI("XdfGetExpectedDownloadSize('{}'): not on the hub", item_name);
     return X_HRESULT_FROM_WIN32(X_ERROR_FILE_NOT_FOUND);
   }
   *size_ptr = static_cast<uint32_t>(size);
-  XELOGE("XdfGetExpectedDownloadSize('{}') -> {} bytes", item_name, size);
+  XELOGI("XdfGetExpectedDownloadSize('{}') -> {} bytes", item_name, size);
   return X_E_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XdfGetExpectedDownloadSize, kNone, kSketchy);
@@ -2003,7 +2093,7 @@ dword_result_t XdfGetItem_entry(lpstring_t name, lpvoid_t buffer,
   if (result == X_ERROR_SUCCESS) {
     std::memcpy(buffer.as<uint8_t*>(), bytes.data(), bytes.size());
   }
-  XELOGE("XdfGetItem('{}', {} byte buffer) -> {}", item_name,
+  XELOGI("XdfGetItem('{}', {} byte buffer) -> {}", item_name,
          buffer_size.value(),
          result == X_ERROR_SUCCESS ? fmt::format("{} bytes", bytes.size())
                                    : std::string("not available"));
@@ -2022,7 +2112,7 @@ dword_result_t XdfCacheItem_entry(lpstring_t name,
   }
   const std::string item_name = name.value();
   const bool cached = !XdfItemPath(item_name).empty();
-  XELOGE("XdfCacheItem('{}') -> {}", item_name,
+  XELOGI("XdfCacheItem('{}') -> {}", item_name,
          cached ? "cached" : "not available");
   const X_RESULT result = cached ? X_ERROR_SUCCESS : X_ERROR_FILE_NOT_FOUND;
   if (overlapped) {

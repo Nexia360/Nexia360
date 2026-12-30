@@ -1078,14 +1078,14 @@ bool XexModule::Load(const std::string_view name, const std::string_view path,
 
     result_code = ReadImage(xex_addr, xex_length, xe_xex2_devkit_key);
     if (result_code) {
-      XELOGE(
+      XELOGI(
           "XEX load failed with code {}, trying with xex1 retail encryption "
           "key...",
           result_code);
 
       result_code = ReadImage(xex_addr, xex_length, xe_xex1_retail_key);
       if (result_code) {
-        XELOGE(
+        XELOGI(
             "XEX load failed with code {}, trying with xex1 devkit encryption "
             "key...",
             result_code);

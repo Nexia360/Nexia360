@@ -233,10 +233,7 @@ X_HRESULT XamApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
       xam->loader_data().launch_data =
           BuildNavigateLaunchData(navigate_uri, caller_app_id);
 
-      // Deliberately at error level. This is the one line that says whether
-      // a tile got as far as the dashboard, and the default log_level is 0 -
-      // errors only - so anything quieter would not survive a user's log.
-      XELOGE("XamLaunchURI('{}') -> '{}', navigating title {:08X} to '{}'", uri,
+      XELOGI("XamLaunchURI('{}') -> '{}', navigating title {:08X} to '{}'", uri,
              resolved.uri, resolved.title_id, navigate_uri);
       kernel_state_->BroadcastNotification(
           kXNotificationSystemStorageDevicesChanged, 0);

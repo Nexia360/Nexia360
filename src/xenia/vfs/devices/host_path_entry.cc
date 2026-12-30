@@ -56,7 +56,7 @@ HostPathEntry* HostPathEntry::Create(Device* device, Entry* parent,
 X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
   if (is_read_only() && (desired_access & (FileAccess::kFileWriteData |
                                            FileAccess::kFileAppendData))) {
-    XELOGE("Attempting to open file for write access on read-only device");
+    XELOGI("Attempting to open file for write access on read-only device");
     return X_STATUS_ACCESS_DENIED;
   }
   auto file_handle =
@@ -103,10 +103,13 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
   if (entry->attributes() & kFileAttributeDirectory) {
     // Delete entire directory and contents.
     auto removed = std::filesystem::remove_all(full_path, ec);
-    XELOGE("[vfs-delete] directory {} - {} entries removed{}",
-           xe::path_to_utf8(full_path),
-           removed == static_cast<std::uintmax_t>(-1) ? 0 : removed,
-           ec ? " (" + ec.message() + ")" : std::string());
+    if (ec) {
+      XELOGE("[vfs-delete] directory {} could not be removed: {}",
+             xe::path_to_utf8(full_path), ec.message());
+    } else {
+      XELOGI("[vfs-delete] directory {} - {} entries removed",
+             xe::path_to_utf8(full_path), removed);
+    }
     return removed >= 1 && removed != static_cast<std::uintmax_t>(-1);
   } else {
     // Skip directories, they we're handled above.
@@ -140,7 +143,7 @@ void HostPathEntry::RenameEntryInternal(
            xe::path_to_utf8(host_path_), new_host_path_, ec.message());
     return;
   }
-  XELOGE("[vfs-rename] {} -> {}", xe::path_to_utf8(host_path_), new_host_path_);
+  XELOGI("[vfs-rename] {} -> {}", xe::path_to_utf8(host_path_), new_host_path_);
   host_path_ = new_host_path_;
 }
 

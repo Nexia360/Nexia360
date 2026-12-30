@@ -31,6 +31,10 @@ class A64Function : public GuestFunction {
   size_t machine_code_length() const override {
     return machine_code_length_.load(std::memory_order_acquire);
   }
+  void ClearMachineCode() override {
+    machine_code_.store(nullptr, std::memory_order_release);
+    machine_code_length_.store(0, std::memory_order_release);
+  }
 
   void Setup(uint8_t* machine_code, size_t machine_code_length);
 

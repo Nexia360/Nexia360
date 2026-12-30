@@ -53,6 +53,7 @@ class IConfigVar : virtual public ICommandVar {
   virtual std::string config_value() const = 0;
   virtual void LoadConfigValue(const toml::node* result) = 0;
   virtual void LoadGameConfigValue(const toml::node* result) = 0;
+  virtual void ClearGameConfigValue() = 0;
   virtual void ResetConfigValueToDefault() = 0;
 };
 
@@ -92,6 +93,7 @@ class ConfigVar : public CommandVar<T>, virtual public IConfigVar {
   void AddToLaunchOptions(cxxopts::Options* options) override;
   void LoadConfigValue(const toml::node* result) override;
   void LoadGameConfigValue(const toml::node* result) override;
+  void ClearGameConfigValue() override;
   void SetConfigValue(T val);
   void SetGameConfigValue(T val);
   // Changes the actual value used to the one specified, and also makes it the
@@ -296,6 +298,14 @@ void ConfigVar<T>::SetConfigValue(T val) {
 template <class T>
 void ConfigVar<T>::SetGameConfigValue(T val) {
   game_config_value_ = std::make_unique<T>(val);
+  UpdateValue();
+}
+template <class T>
+void ConfigVar<T>::ClearGameConfigValue() {
+  if (!game_config_value_) {
+    return;
+  }
+  game_config_value_.reset();
   UpdateValue();
 }
 template <class T>
@@ -522,7 +532,7 @@ class IConfigVarUpdate {
   // If you're reviewing a pull request with a change here, check if 1) has been
   // done by the submitter before merging.
   static constexpr uint32_t kLastCommittedUpdateDate =
-      MakeConfigVarUpdateDate(2026, 11, 8, 12);
+      MakeConfigVarUpdateDate(2026, 12, 30, 14);
 
   virtual ~IConfigVarUpdate() = default;
 

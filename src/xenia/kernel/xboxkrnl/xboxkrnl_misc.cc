@@ -161,7 +161,7 @@ dword_result_t MicDeviceRequest_entry(pointer_t<X_MIC_DEVICE> device_ptr) {
   if (!device_ptr) {
     return X_STATUS_INVALID_PARAMETER;
   }
-  XELOGE("MicDeviceRequest State: {:08X} Action: {:04X} USER: {:08X}",
+  XELOGD("MicDeviceRequest State: {:08X} Action: {:04X} USER: {:08X}",
          static_cast<uint32_t>(device_ptr->info.state.get()),
          static_cast<uint16_t>(device_ptr->info.request_type.get()),
          device_ptr->info.user_index.get());

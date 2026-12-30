@@ -182,16 +182,34 @@ dword_result_t NtAllocateVirtualMemory_entry(lpdword_t base_addr_ptr,
   uint32_t address = 0;
   BaseHeap* heap;
   HeapAllocationInfo prev_alloc_info = {};
-  bool was_commited = false;
+  std::vector<std::pair<uint32_t, uint32_t>> uncommitted;
 
   if (adjusted_base != 0) {
     heap = kernel_memory()->LookupHeap(adjusted_base);
+    if (!heap) {
+      return X_STATUS_INVALID_PARAMETER;
+    }
     if (heap->page_size() != page_size) {
       // Specified the wrong page size for the wrong heap.
       return X_STATUS_ACCESS_DENIED;
     }
-    was_commited = heap->QueryRegionInfo(adjusted_base, &prev_alloc_info) &&
-                   (prev_alloc_info.state & kMemoryAllocationCommit) != 0;
+    const uint64_t range_end = uint64_t(adjusted_base) + adjusted_size;
+    for (uint64_t at = adjusted_base; at < range_end;) {
+      prev_alloc_info = {};
+      if (!heap->QueryRegionInfo(static_cast<uint32_t>(at), &prev_alloc_info) ||
+          !prev_alloc_info.region_size) {
+        uncommitted.emplace_back(static_cast<uint32_t>(at),
+                                 static_cast<uint32_t>(range_end - at));
+        break;
+      }
+      const uint64_t run_end =
+          std::min<uint64_t>(at + prev_alloc_info.region_size, range_end);
+      if (!(prev_alloc_info.state & kMemoryAllocationCommit)) {
+        uncommitted.emplace_back(static_cast<uint32_t>(at),
+                                 static_cast<uint32_t>(run_end - at));
+      }
+      at = run_end;
+    }
 
     if (heap->AllocFixed(adjusted_base, adjusted_size, page_size,
                          allocation_type, protect)) {
@@ -202,6 +220,9 @@ dword_result_t NtAllocateVirtualMemory_entry(lpdword_t base_addr_ptr,
     heap = kernel_memory()->LookupHeapByType(false, page_size);
     heap->Alloc(adjusted_size, page_size, allocation_type, protect, top_down,
                 &address);
+    if (address) {
+      uncommitted.emplace_back(address, adjusted_size);
+    }
   }
   if (!address) {
     // Failed - assume no memory available.
@@ -210,13 +231,13 @@ dword_result_t NtAllocateVirtualMemory_entry(lpdword_t base_addr_ptr,
 
   // Zero memory, if needed.
   if (address && !(alloc_type & X_MEM_NOZERO)) {
-    if (alloc_type & X_MEM_COMMIT) {
+    if ((alloc_type & X_MEM_COMMIT) && !uncommitted.empty()) {
       if (!(protect & kMemoryProtectWrite)) {
         heap->Protect(address, adjusted_size,
                       kMemoryProtectRead | kMemoryProtectWrite);
       }
-      if (!was_commited) {
-        kernel_memory()->Zero(address, adjusted_size);
+      for (const auto& [run_address, run_size] : uncommitted) {
+        kernel_memory()->Zero(run_address, run_size);
       }
       if (!(protect & kMemoryProtectWrite)) {
         heap->Protect(address, adjusted_size, protect);
@@ -256,7 +277,7 @@ dword_result_t NtProtectVirtualMemory_entry(lpdword_t base_addr_ptr,
   }
 
   auto heap = kernel_memory()->LookupHeap(*base_addr_ptr);
-  if (heap->heap_type() != HeapType::kGuestVirtual) {
+  if (!heap || heap->heap_type() != HeapType::kGuestVirtual) {
     return X_STATUS_INVALID_PARAMETER;
   }
   // Adjust the base downwards to the nearest page boundary.
@@ -307,7 +328,7 @@ dword_result_t NtFreeVirtualMemory_entry(lpdword_t base_addr_ptr,
   }
 
   auto heap = kernel_state()->memory()->LookupHeap(base_addr_value);
-  if (heap->heap_type() != HeapType::kGuestVirtual) {
+  if (!heap || heap->heap_type() != HeapType::kGuestVirtual) {
     return X_STATUS_INVALID_PARAMETER;
   }
   XELOGD("NtFreeVirtualMemory({:08X}, {:X}, type {:X})", base_addr_value,
@@ -577,12 +598,18 @@ void MmFreePhysicalMemory_entry(dword_t type, dword_t base_address) {
   assert_true((base_address & 0x1F) == 0);
 
   auto heap = kernel_state()->memory()->LookupHeap(base_address);
+  if (!heap) {
+    return;
+  }
   heap->Release(base_address);
 }
 DECLARE_XBOXKRNL_EXPORT1(MmFreePhysicalMemory, kMemory, kImplemented);
 
 dword_result_t MmQueryAddressProtect_entry(dword_t base_address) {
   auto heap = kernel_state()->memory()->LookupHeap(base_address);
+  if (!heap) {
+    return 0;
+  }
   uint32_t access;
   uint32_t state = 0;
   if (!heap->QueryProtect(base_address, &access, &state)) {
@@ -617,7 +644,7 @@ void MmSetAddressProtect_entry(lpvoid_t base_address, dword_t region_size,
   // More research required: 544307D1 uses it with base_address in xex range,
   // which causes write exception in long term. Probably console disables
   // modification of xex range page protection for security reasons.
-  if (heap->heap_type() == HeapType::kGuestXex) {
+  if (!heap || heap->heap_type() == HeapType::kGuestXex) {
     return;
   }
 
@@ -628,7 +655,7 @@ DECLARE_XBOXKRNL_EXPORT1(MmSetAddressProtect, kMemory, kImplemented);
 dword_result_t MmQueryAllocationSize_entry(lpvoid_t base_address) {
   auto heap = kernel_state()->memory()->LookupHeap(base_address);
   uint32_t size;
-  if (!heap->QuerySize(base_address, &size)) {
+  if (!heap || !heap->QuerySize(base_address, &size)) {
     size = 0;
   }
 
@@ -856,6 +883,9 @@ uint32_t xeAllocatePoolTypeWithTag(PPCContext* context, uint32_t size,
 
     uint32_t addr =
         kernel_state()->memory()->SystemHeapAlloc(adjusted_size, 64);
+    if (!addr) {
+      return 0;
+    }
 
     auto result_ptr = context->TranslateVirtual<X_POOL_ALLOC_HEADER*>(addr);
     result_ptr->block_size = static_cast<uint8_t>(
@@ -913,7 +943,7 @@ dword_result_t KeGetImagePageTableEntry_entry(dword_t address,
                                               const ppc_context_t& ctx) {
   auto kernel_state = ctx->kernel_state;
   xe::BaseHeap* image_heap = kernel_state->memory()->LookupHeap(address);
-  if (image_heap->heap_type() != HeapType::kGuestXex) {
+  if (!image_heap || image_heap->heap_type() != HeapType::kGuestXex) {
     return 0;
   }
   uint32_t returned_value = address - image_heap->heap_base();

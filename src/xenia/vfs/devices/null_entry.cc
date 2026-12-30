@@ -43,7 +43,7 @@ NullEntry* NullEntry::Create(Device* device, Entry* parent,
 X_STATUS NullEntry::Open(uint32_t desired_access, File** out_file) {
   if (is_read_only() && (desired_access & (FileAccess::kFileWriteData |
                                            FileAccess::kFileAppendData))) {
-    XELOGE("Attempting to open file for write access on read-only device");
+    XELOGI("Attempting to open file for write access on read-only device");
     return X_STATUS_ACCESS_DENIED;
   }
 

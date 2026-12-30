@@ -14,6 +14,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/stall_meter.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/shared_memory.h"
 
@@ -909,6 +910,7 @@ bool TextureCache::LoadTextureData(Texture& texture) {
     return true;
   }
 
+  stall_meter::Timer timer(stall_meter::kTextureLoad);
   TextureKey texture_key = texture.key();
 
   // Implementation may load multiple blocks at once via accesses of up to 128

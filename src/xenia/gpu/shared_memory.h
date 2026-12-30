@@ -115,6 +115,24 @@ class SharedMemory {
   // regions in those pages.
   void RangeWrittenByGpu(uint32_t start, uint32_t length);
 
+  void SetUploadTracking(bool enabled) {
+    upload_tracking_ = enabled;
+    tracked_uploads_.clear();
+  }
+  size_t TrackedUploadCount() const { return tracked_uploads_.size(); }
+  bool WasUploadedWhileTracking(uint32_t start, uint32_t length,
+                                size_t first_upload) const {
+    const uint64_t end = uint64_t(start) + length;
+    for (size_t i = first_upload; i < tracked_uploads_.size(); ++i) {
+      const auto& upload = tracked_uploads_[i];
+      if (upload.first < end &&
+          start < uint64_t(upload.first) + upload.second) {
+        return true;
+      }
+    }
+    return false;
+  }
+
  protected:
   SharedMemory(Memory& memory);
   // Call in implementation-specific initialization.
@@ -294,6 +312,9 @@ class SharedMemory {
   // GPU-written memory downloading for traces. <Start address, length>.
   std::vector<std::pair<uint32_t, uint32_t>> trace_download_ranges_;
   uint32_t trace_download_page_count_ = 0;
+
+  bool upload_tracking_ = false;
+  std::vector<std::pair<uint32_t, uint32_t>> tracked_uploads_;
 
   // Triggers the watches (global and per-range), removing triggered range
   // watches.

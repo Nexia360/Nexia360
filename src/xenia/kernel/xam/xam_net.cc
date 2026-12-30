@@ -417,6 +417,12 @@ dword_result_t NetDll_XnpLogonGetStatus_entry(
 }
 DECLARE_XAM_EXPORT1(NetDll_XnpLogonGetStatus, kNetworking, kStub);
 
+void NetDll_XnpLoadConfigParams_entry() {}
+DECLARE_XAM_EXPORT1(NetDll_XnpLoadConfigParams, kNetworking, kStub);
+
+void NetDll_XnpLoadMachineAccount_entry() {}
+DECLARE_XAM_EXPORT1(NetDll_XnpLoadMachineAccount, kNetworking, kStub);
+
 // Alias XAuthGetToken
 dword_result_t XamGetToken_entry(dword_t user_index, dword_t url_ptr,
                                  dword_t url_size, lpdword_t token_out_ptr,
@@ -508,7 +514,7 @@ dword_result_t NetDll_XNetGetOpt_entry(dword_t caller, dword_t option_id,
       std::memcpy(buffer_ptr, &xnet_startup_params, sizeof(XNetStartupParams));
       return 0;
     default:
-      XELOGE("NetDll_XNetGetOpt: option {} unimplemented", option_id.value());
+      XELOGI("NetDll_XNetGetOpt: option {} unimplemented", option_id.value());
       return uint32_t(X_WSAError::X_WSAEINVAL);
   }
 }
@@ -2705,7 +2711,8 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
   // Scoped to the title so the addresses mean something, but it fires on EVERY
   // select() with no counter, no rate limit and no one-shot -- a throttled
   // probe cannot catch the moment the window goes bad.
-  if (kernel_state()->title_id() == 0x41560855) {
+  if (kernel_state()->title_id() == 0x41560855 &&
+      logging::ShouldLog(LogLevel::Debug)) {
     // TranslateVirtual does NOT validate - it just adds to the memory base, so
     // it returns a non-null host pointer for an address that was never
     // committed and dereferencing it faults. A `p ? *p : default` check is
@@ -2802,7 +2809,7 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
         iname[i] = c;
       }
     }
-    XELOGE(
+    XELOGD(
         "[bo1-ffotd] dlsize={:08X} dldone={} zoned={} execd={} | ring={:08X} "
         "consumed={:08X} blocks={} off={:08X} | sptr={:08X} slen={:08X} "
         "nstream={} window={:08X} neg={} | waith={:08X} zcnt={:08X} "

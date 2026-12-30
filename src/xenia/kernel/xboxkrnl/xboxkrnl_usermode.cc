@@ -18,6 +18,7 @@
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
+#include "xenia/base/stall_meter.h"
 #include "xenia/cpu/backend/code_cache.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/thread_state.h"
@@ -705,7 +706,7 @@ uint32_t UserModeCodeFault(PPCContext* context, uint32_t address) {
   if (!TrapIntoHandler(context, state, state->exception_record, address,
                        &resume_address)) {
     // The kernel resumed the trap at the target, which still has no code.
-    XELOGE("User mode: the fetch fault at {:08X} was retried by the kernel",
+    XELOGI("User mode: the fetch fault at {:08X} was retried by the kernel",
            address);
     return 0;
   }
@@ -748,19 +749,29 @@ Memory::UserFaultResult UserModeFault(uint32_t fault_address, bool is_write,
   }
   const uint32_t address = function->MapMachineCodeToGuestAddress(ex->pc());
   FillAccessViolationRecord(state, address, is_write, fault_address);
+  stall_meter::Timer timer(stall_meter::kFault);
   if (RunFaultHandler(context, state, address)) {
     // The retry runs from the host registers, so changes the handler made to
     // the frame are lost.
     return Memory::UserFaultResult::kTaken;
   }
-  // The handler did not fix the page and retry: the runtime turns these into
-  // managed exceptions (NullReferenceException), so this is the trail of an
-  // exception that may end the title.
-  XELOGW(
+  XELOGD(
       "User mode: {} of {:08X} by {:08X} (lr {:08X}) not retried, restarts at "
       "{:08X}",
       is_write ? "write" : "read", fault_address, address,
       uint32_t(context->lr), state->restart_address);
+  constexpr uint32_t kXboxGameMemoryEnd = 0x08000000;
+  static std::atomic<uint32_t> last_game_fault{0};
+  if (fault_address < kXboxGameMemoryEnd &&
+      last_game_fault.exchange(fault_address) != fault_address) {
+    std::string registers;
+    for (uint32_t i = 0; i < 32; ++i) {
+      registers += fmt::format(" {:08X}", uint32_t(context->r[i]));
+    }
+    XELOGI("[game fault] {} of {:08X} by {:08X}, restarts at {:08X}, r0-r31{}",
+           is_write ? "write" : "read", fault_address, address,
+           state->restart_address, registers);
+  }
   DivertToThunk(ex, &RestartUserModeThunk);
   return Memory::UserFaultResult::kDiverted;
 }

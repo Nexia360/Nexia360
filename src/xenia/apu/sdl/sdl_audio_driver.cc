@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "xenia/apu/apu_flags.h"
+#include "xenia/apu/audio_meter.h"
 #include "xenia/apu/conversion.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/logging.h"
@@ -161,8 +162,10 @@ void SDLAudioDriver::SDLCallback(void* userdata, Uint8* stream, int len) {
 
   std::unique_lock<std::mutex> guard(driver->frames_mutex_);
   if (driver->frames_queued_.empty()) {
+    ++audio_meter::host_empty;
     std::memset(stream, 0, len);
   } else {
+    ++audio_meter::host_played;
     auto buffer = driver->frames_queued_.front();
     driver->frames_queued_.pop();
     if (cvars::mute) {

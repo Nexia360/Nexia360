@@ -20,6 +20,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/stall_meter.h"
 #include "xenia/base/xxhash.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
@@ -983,6 +984,7 @@ void VulkanPipelineCache::CreationThread() {
 bool VulkanPipelineCache::TranslateAnalyzedShader(
     SpirvShaderTranslator& translator,
     VulkanShader::VulkanTranslation& translation) {
+  stall_meter::Timer timer(stall_meter::kShader);
   VulkanShader& shader = static_cast<VulkanShader&>(translation.shader());
 
   // Perform translation.
@@ -3272,8 +3274,13 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
   VkPipeline pipeline;
-  VkResult result = dfn.vkCreateGraphicsPipelines(
-      device, vk_pipeline_cache_, 1, &pipeline_create_info, nullptr, &pipeline);
+  VkResult result;
+  {
+    stall_meter::Timer timer(stall_meter::kPipeline);
+    result = dfn.vkCreateGraphicsPipelines(device, vk_pipeline_cache_, 1,
+                                           &pipeline_create_info, nullptr,
+                                           &pipeline);
+  }
   if (result != VK_SUCCESS) {
     if (creation_arguments.pixel_shader) {
       XELOGE(

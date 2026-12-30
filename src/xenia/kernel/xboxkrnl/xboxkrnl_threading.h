@@ -85,6 +85,9 @@ void PostTitleWork(std::function<void(PPCContext*)> work);
 void EnterTitleDispatch(PPCContext* context);
 void LeaveTitleDispatch(PPCContext* context);
 
+void RunDeferredDpcs(PPCContext* context);
+void ResetDpcs();
+
 class TitleCpuScope {
  public:
   explicit TitleCpuScope(uint32_t cpu);

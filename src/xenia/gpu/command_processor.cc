@@ -17,10 +17,12 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/profiling.h"
+#include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/gpu/packet_disassembler.h"
 #include "xenia/gpu/sampler_info.h"
+#include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/xenos_zpd_report.h"
 #include "xenia/kernel/kernel_state.h"
@@ -109,8 +111,9 @@ DEFINE_bool(
     readback_memexport, false,
     "Read data written by memory export in shaders on the CPU. "
     "This may be needed in some games (but many only access exported data on "
-    "the GPU, and this flag isn't needed to handle such behavior), but causes "
-    "mid-frame synchronization, so it has a huge performance impact.",
+    "the GPU, and this flag isn't needed to handle such behavior). The GPU is "
+    "waited for when the game could next notice its progress rather than after "
+    "every export draw, but each such wait still costs performance.",
     "GPU");
 
 namespace xe {
@@ -374,6 +377,7 @@ void CommandProcessor::WorkerThreadMain() {
       // We've run out of commands to execute.
       // We spin here waiting for new ones, as the overhead of waiting on our
       // event is too high.
+      stall_meter::Timer timer(stall_meter::kGpuNoCommands);
       OnWorkerIdle();
       PrepareForWait();
       uint32_t loop_count = 0;
@@ -413,6 +417,7 @@ void CommandProcessor::WorkerThreadMain() {
     //     that many indices.
     // Keep in mind that the gpu also updates the cpu-side copy if the write
     // pointer and read pointer would be equal
+    FlushReadbackIfPending();
     if (read_ptr_writeback_ptr_) {
       xe::store_and_swap<uint32_t>(
           memory_->TranslatePhysical(read_ptr_writeback_ptr_), read_ptr_index_);
@@ -578,6 +583,127 @@ void CommandProcessor::LogRegisterSets(uint32_t base_register_index,
 #endif
 }
 
+void CommandProcessor::ClearReadback() {
+  memexport_readback_pending_.clear();
+  memexport_readback_pending_size_ = 0;
+  if (memexport_readback_shared_memory_) {
+    memexport_readback_shared_memory_->SetUploadTracking(false);
+  }
+}
+
+void CommandProcessor::FlushReadbackBeforeDraw(SharedMemory& shared_memory,
+                                               bool is_draw) {
+  memexport_readback_shared_memory_ = &shared_memory;
+  if (!IsReadbackPending()) {
+    return;
+  }
+  uint64_t index_start = 0;
+  uint64_t index_end = 0;
+  if (is_draw) {
+    const RegisterFile& regs = *register_file_;
+    const auto draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+    if (draw_initiator.source_select == xenos::SourceSelect::kDMA) {
+      index_start = regs[XE_GPU_REG_VGT_DMA_BASE] & 0x1FFFFFFF;
+      index_end = index_start + (uint64_t(draw_initiator.num_indices) << 2);
+    }
+  }
+  for (const MemexportReadbackRange& range : memexport_readback_pending_) {
+    if (!shared_memory.IsRangeValid(range.address, range.size) ||
+        shared_memory.WasUploadedWhileTracking(range.address, range.size,
+                                               range.first_upload) ||
+        (index_start < uint64_t(range.address) + range.size &&
+         range.address < index_end)) {
+      FlushReadback();
+      return;
+    }
+  }
+}
+
+uint32_t CommandProcessor::GatherMemexportReadbackRanges(
+    const std::vector<draw_util::MemExportRange>& memexport_ranges) {
+  memexport_readback_draw_ranges_.clear();
+  uint64_t total_size = 0;
+  for (const draw_util::MemExportRange& memexport_range : memexport_ranges) {
+    const uint32_t address = memexport_range.base_address_dwords << 2;
+    if (!memexport_range.size_bytes || address >= SharedMemory::kBufferSize) {
+      continue;
+    }
+    const uint32_t size = std::min(memexport_range.size_bytes,
+                                   SharedMemory::kBufferSize - address);
+    memexport_readback_draw_ranges_.push_back({address, size, 0});
+    total_size += size;
+  }
+  if (total_size > UINT32_MAX / 2) {
+    XELOGE("Memexport readback of {} bytes is too large, skipping", total_size);
+    memexport_readback_draw_ranges_.clear();
+    return 0;
+  }
+  return static_cast<uint32_t>(total_size);
+}
+
+uint32_t CommandProcessor::GetGrownReadbackBufferSize(uint32_t size) const {
+  const uint64_t wanted =
+      (uint64_t(memexport_readback_pending_size_) + size) * 2;
+  return std::max(size * 2,
+                  static_cast<uint32_t>(
+                      std::min(wanted, uint64_t(kMaxGrownReadbackBufferSize))));
+}
+
+uint32_t CommandProcessor::AddMemexportReadbackRange(uint32_t address,
+                                                     uint32_t size) {
+  for (const MemexportReadbackRange& range : memexport_readback_pending_) {
+    if (address >= range.address &&
+        uint64_t(address) + size <= uint64_t(range.address) + range.size) {
+      return UINT32_MAX;
+    }
+  }
+  const uint32_t snapshot_offset = memexport_readback_pending_size_;
+  if (memexport_readback_pending_.empty() &&
+      memexport_readback_shared_memory_) {
+    memexport_readback_shared_memory_->SetUploadTracking(true);
+  }
+  memexport_readback_pending_.push_back(
+      {address, size, snapshot_offset,
+       memexport_readback_shared_memory_
+           ? memexport_readback_shared_memory_->TrackedUploadCount()
+           : 0});
+  memexport_readback_pending_size_ += size;
+  return snapshot_offset;
+}
+
+void CommandProcessor::WriteMemexportReadbackToGuest(const uint8_t* mapping,
+                                                     uint32_t half_size) {
+  constexpr uint32_t kBlockSize = 64;
+  SharedMemory* shared_memory = memexport_readback_shared_memory_;
+  for (const MemexportReadbackRange& range : memexport_readback_pending_) {
+    const uint8_t* before = mapping + range.snapshot_offset;
+    const uint8_t* after = before + half_size;
+    uint8_t* guest = memory_->TranslatePhysical(range.address);
+    const bool reuploaded =
+        shared_memory && shared_memory->WasUploadedWhileTracking(
+                             range.address, range.size, range.first_upload);
+    for (uint32_t offset = 0; offset < range.size; offset += kBlockSize) {
+      const uint32_t block_size = std::min(kBlockSize, range.size - offset);
+      if (!std::memcmp(before + offset, after + offset, block_size)) {
+        continue;
+      }
+      const bool cpu_wrote =
+          reuploaded ||
+          (shared_memory &&
+           !shared_memory->IsRangeValid(range.address + offset, block_size));
+      for (uint32_t i = offset; i < offset + block_size; ++i) {
+        if (after[i] != before[i] && (!cpu_wrote || guest[i] == before[i])) {
+          guest[i] = after[i];
+        }
+      }
+    }
+    if (reuploaded) {
+      shared_memory->MemoryInvalidationCallback(range.address, range.size,
+                                                true);
+    }
+  }
+}
+
 void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
                                                   uint32_t value) {
   RegisterFile& regs = *register_file_;
@@ -586,6 +712,7 @@ void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
     uint32_t scratch_reg = index - XE_GPU_REG_SCRATCH_REG0;
     if ((1 << scratch_reg) & regs.values[XE_GPU_REG_SCRATCH_UMSK]) {
       // Enabled - write to address.
+      FlushReadbackIfPending();
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
       xe::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr), value);

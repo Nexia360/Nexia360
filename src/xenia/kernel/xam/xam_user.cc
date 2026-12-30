@@ -299,7 +299,7 @@ uint32_t XamUserReadProfileSettingsEx(
   for (const uint32_t setting_id : settings_ids) {
     if (!UserSetting::is_setting_valid(setting_id)) {
       if (!setting_id) {
-        XELOGE("{} requested unknown setting {:08X}", __func__, setting_id);
+        XELOGI("{} requested unknown setting {:08X}", __func__, setting_id);
         continue;
       }
     }
@@ -1151,7 +1151,7 @@ static bool EnsureLaunchShortcut(Emulator* emulator, const PlayedTitle& title,
   if (!title.icon.empty() && XSUCCEEDED(record.SetThumbnail(title.icon))) {
     record.Flush();
   }
-  XELOGE("[shortcut] {:08X} '{}' -> {}", title.title_id, title.title_name,
+  XELOGI("[shortcut] {:08X} '{}' -> {}", title.title_id, title.title_name,
          wanted);
   return true;
 }

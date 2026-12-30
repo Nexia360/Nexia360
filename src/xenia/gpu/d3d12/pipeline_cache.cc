@@ -23,6 +23,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/stall_meter.h"
 #include "xenia/base/string.h"
 #include "xenia/base/string_buffer.h"
 #include "xenia/base/xxhash.h"
@@ -155,19 +156,19 @@ bool PipelineCache::Initialize() {
   if (cvars::d3d12_dxbc_disasm_dxilconv) {
     if (FAILED(provider.DxbcConverterCreateInstance(
             CLSID_DxbcConverter, IID_PPV_ARGS(&dxbc_converter_)))) {
-      XELOGE(
+      XELOGI(
           "Failed to create DxbcConverter, converted DXIL disassembly for "
           "debugging will be unavailable");
     }
     if (FAILED(provider.DxcCreateInstance(CLSID_DxcUtils,
                                           IID_PPV_ARGS(&dxc_utils_)))) {
-      XELOGE(
+      XELOGI(
           "Failed to create DxcUtils, converted DXIL disassembly for debugging "
           "will be unavailable");
     }
     if (FAILED(provider.DxcCreateInstance(CLSID_DxcCompiler,
                                           IID_PPV_ARGS(&dxc_compiler_)))) {
-      XELOGE(
+      XELOGI(
           "Failed to create DxcCompiler, converted DXIL disassembly for "
           "debugging will be unavailable");
     }
@@ -956,6 +957,7 @@ bool PipelineCache::TranslateAnalyzedShader(
     DxbcShaderTranslator& translator,
     D3D12Shader::D3D12Translation& translation, IDxbcConverter* dxbc_converter,
     IDxcUtils* dxc_utils, IDxcCompiler* dxc_compiler) {
+  stall_meter::Timer timer(stall_meter::kShader);
   D3D12Shader& shader = static_cast<D3D12Shader&>(translation.shader());
 
   // Perform translation.
@@ -2873,6 +2875,7 @@ void PipelineCache::EnsurePipelineShadersTranslated(
 
 ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
     const PipelineRuntimeDescription& runtime_description) {
+  stall_meter::Timer timer(stall_meter::kPipeline);
   const PipelineDescription& description = runtime_description.description;
 
   if (runtime_description.pixel_shader != nullptr) {

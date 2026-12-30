@@ -56,6 +56,7 @@ class EntryTable {
   // Drops every ready entry overlapping [start, end] and returns what they
   // compiled, so the caller can let their modules forget them too.
   std::vector<Function*> DeleteRange(uint32_t start, uint32_t end);
+  std::vector<uint32_t> DeleteFailedRange(uint32_t start, uint32_t end);
 
   std::vector<Function*> FindWithAddress(uint32_t address);
 
@@ -63,6 +64,7 @@ class EntryTable {
   xe::global_critical_region global_critical_region_;
   // TODO(benvanik): replace with a better data structure.
   xe::split_map<uint32_t, Entry*> map_;
+  std::vector<Entry*> retired_;
   // std::unordered_map<uint32_t, Entry*> map_;
 };
 

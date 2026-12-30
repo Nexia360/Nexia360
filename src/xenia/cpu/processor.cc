@@ -21,6 +21,7 @@
 #include "xenia/base/memory.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/stall_meter.h"
 #include "xenia/base/threading.h"
 #include "xenia/cpu/backend/code_cache.h"
 #include "xenia/cpu/breakpoint.h"
@@ -407,6 +408,15 @@ void Processor::RemoveModule(const std::string_view name, Module* exact) {
         name, addressed_functions.size(), translated, code_low, code_high,
         range_shared ? " (range kept, shared with a live module)" : "",
         modules_.size() - 1);
+    if (backend_ && backend_->code_cache()) {
+      std::unordered_set<const GuestFunction*> owned;
+      (*itr)->ForEachFunction([&owned](Function* function) {
+        if (function->is_guest()) {
+          owned.insert(static_cast<GuestFunction*>(function));
+        }
+      });
+      backend_->code_cache()->ForgetFunctions(owned);
+    }
     modules_.erase(itr);
 
     if (!range_shared) {
@@ -479,8 +489,16 @@ void Processor::FlushCode() {
   for (const auto& module : modules_) {
     module->ForEachFunction([](Function* function) {
       if (function->is_guest() &&
-          function->status() == Symbol::Status::kDefined) {
+          (function->status() == Symbol::Status::kDefined ||
+           function->status() == Symbol::Status::kDefining)) {
+        static_cast<GuestFunction*>(function)->ClearMachineCode();
         function->set_status(Symbol::Status::kDeclared);
+      } else if (function->status() == Symbol::Status::kDeclaring ||
+                 function->status() == Symbol::Status::kFailed) {
+        function->set_status(Symbol::Status::kFailed);
+        if (function->module()) {
+          function->module()->ForgetSymbol(function->address());
+        }
       }
     });
   }
@@ -489,7 +507,7 @@ void Processor::FlushCode() {
   // into the old cache. The next title that enters user mode enables it again
   // when its imports bind.
   if (dynamic_code_module_) {
-    XELOGE(
+    XELOGD(
         "Processor::FlushCode: dynamic code translated {} time(s) in the "
         "background, {} on guest threads, {} again after a sweep mid-way, {} "
         "dropped by a sweep, {} call rebinds kept (xna_loose_bl {})",
@@ -510,6 +528,7 @@ void Processor::FlushCode() {
   if (backend_) {
     // Every thread's cache of dynamic call targets points into it too.
     backend_->InvalidateDynamicCalls(0, UINT32_MAX);
+    backend_->ClearReservations();
   }
   auto* code_cache = backend_ ? backend_->code_cache() : nullptr;
   const size_t flushed = code_cache ? code_cache->Flush() : 0;
@@ -525,10 +544,51 @@ void Processor::FlushCode() {
   ResumeBackgroundTranslation();
 }
 
+void Processor::LockForSuspend() {
+  loose_calls_mutex_.lock();
+  background_mutex_.lock();
+  if (backend_ && backend_->code_cache()) {
+    backend_->code_cache()->LockForSuspend();
+  }
+}
+
+bool Processor::SuspendThreadSafely(xe::threading::Thread* thread,
+                                    uint32_t* out_previous_suspend_count) {
+  constexpr int kAttempts = 64;
+  auto* code_cache = backend_ ? backend_->code_cache() : nullptr;
+  const uint64_t code_low = code_cache ? code_cache->execute_base_address() : 0;
+  const uint64_t code_high =
+      code_cache ? code_low + code_cache->total_size() : 0;
+  for (int attempt = 0;; ++attempt) {
+    {
+      SuspendLock suspend_lock(this);
+      if (!thread->Suspend(out_previous_suspend_count)) {
+        return false;
+      }
+    }
+    uint64_t pc = 0;
+    if (attempt + 1 >= kAttempts || !thread->QuerySuspendedPc(&pc) ||
+        (pc >= code_low && pc < code_high)) {
+      return true;
+    }
+    thread->Resume();
+    xe::threading::MaybeYield();
+  }
+}
+
+void Processor::UnlockForSuspend() {
+  if (backend_ && backend_->code_cache()) {
+    backend_->code_cache()->UnlockForSuspend();
+  }
+  background_mutex_.unlock();
+  loose_calls_mutex_.unlock();
+}
+
 void Processor::InvalidateCodeRange(uint32_t address, uint32_t length) {
   if (!length) {
     return;
   }
+  stall_meter::Timer timer(stall_meter::kSweep);
   const uint32_t end = address + length - 1;
   auto global_lock = global_critical_region_.Acquire();
   // A rebound bl that reads its own word when it runs needs no new code.
@@ -582,9 +642,17 @@ void Processor::InvalidateCodeRange(uint32_t address, uint32_t length) {
         }
       }
       const uint64_t dropped = ++dynamic_code_dropped_;
+      uint32_t patch = 0;
+      const bool branch = end - address == 3 &&
+                          ReadGuestWord(memory_, address, &patch) &&
+                          (patch >> 26) == 18;
+      stall_meter::Add(!branch       ? stall_meter::kDropOther
+                       : (patch & 1) ? stall_meter::kDropCall
+                                     : stall_meter::kDropJump);
       std::string words;
       const uint32_t kernel_address = memory_->UserModeKernelAddress(address);
-      if (IsGuestReadable(memory_, kernel_address)) {
+      if (logging::ShouldLog(LogLevel::Debug) &&
+          IsGuestReadable(memory_, kernel_address)) {
         const uint32_t count = std::min<uint32_t>((end - address) / 4 + 1, 4);
         for (uint32_t i = 0; i < count; ++i) {
           const uint32_t at = address + i * 4;
@@ -603,7 +671,7 @@ void Processor::InvalidateCodeRange(uint32_t address, uint32_t length) {
           }
         }
       }
-      XELOGE("[jit-sweep] #{} {:08X}+{} drops dynamic {:08X}-{:08X}, words{}",
+      XELOGD("[jit-sweep] #{} {:08X}+{} drops dynamic {:08X}-{:08X}, words{}",
              dropped, address, end - address + 1, function->address(),
              function->end_address(), words);
     }
@@ -616,6 +684,11 @@ void Processor::InvalidateCodeRange(uint32_t address, uint32_t length) {
   };
   for (Function* function : entry_table_.DeleteRange(address, end)) {
     forget(function);
+  }
+  for (uint32_t failed : entry_table_.DeleteFailedRange(address, end)) {
+    if (Module* module = LookupModule(failed)) {
+      module->ForgetSymbol(failed);
+    }
   }
   // Dynamic code compiled under another name for the same memory.
   if (!dynamic_code_pieces_.empty()) {
@@ -643,6 +716,11 @@ void Processor::InvalidateCodeRange(uint32_t address, uint32_t length) {
     }
   }
   backend_->InvalidateDynamicCalls(address, end);
+  if (end >= 0x80000000u && address <= 0x9FFFFFFFu) {
+    if (auto* code_cache = backend_->code_cache()) {
+      code_cache->ResetIndirections(address, end == UINT32_MAX ? end : end + 1);
+    }
+  }
 }
 
 void Processor::RecordDynamicCode(const Function* function) {
@@ -739,8 +817,14 @@ uint32_t Processor::SweptCodeEnd(uint32_t address) {
 
 Function* Processor::ResolveFunction(uint32_t address) {
   Entry* entry;
+  const uint64_t wait_start = stall_meter::NowMicros();
   Entry::Status status = entry_table_.GetOrCreate(address, &entry);
+  const uint64_t waited = stall_meter::NowMicros() - wait_start;
+  if (waited >= 100) {
+    stall_meter::Add(stall_meter::kTranslateWait, waited);
+  }
   if (status == Entry::STATUS_NEW) {
+    stall_meter::Timer timer(stall_meter::kTranslate);
     // Needs to be generated. We have the 'lock' on it and must do so now.
     status = CompileEntry(entry, address, false);
   }
@@ -1031,7 +1115,7 @@ bool Processor::DemandFunction(Function* function) {
     if (guest_function->behavior() == Function::Behavior::kDefault &&
         IsGuestIcacheFlush(memory_, guest_function->address())) {
       guest_function->SetupExtern(GuestIcacheFlush);
-      XELOGE("[jit-flush] {:08X} is the runtime's instruction cache flush",
+      XELOGD("[jit-flush] {:08X} is the runtime's instruction cache flush",
              guest_function->address());
     }
     if (!frontend_->DefineFunction(guest_function, debug_info_flags_)) {
@@ -1313,6 +1397,7 @@ bool Processor::OnThreadBreakpointHit(Exception* ex) {
   if (it == thread_debug_infos_.end()) {
     // Not found - exception on a thread we don't know about?
     assert_always("UD2 on a thread we don't track");
+    ResumeAllThreads();
     return false;
   }
   auto thread_info = it->second.get();
@@ -1417,6 +1502,8 @@ bool Processor::OnUnhandledException(Exception* ex) {
   // Notify debugger that exceution stopped.
   // debug_listener_->OnException(info);
   debug_listener_->OnExecutionPaused();
+
+  global_lock.unlock();
 
   // Suspend self.
   Thread::GetCurrentThread()->thread()->Suspend();

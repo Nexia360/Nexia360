@@ -506,7 +506,7 @@ dword_result_t XamContentAggregateCreateEnumerator_entry(qword_t xuid,
   //   AddODDContentTest(e, content_type_enum);
   // }
 
-  XELOGE(
+  XELOGD(
       "XamContentAggregateCreateEnumerator(xuid {:016X}, device {:08X}, "
       "type {:08X}, title {:08X}) -> {} items",
       uint64_t(xuid), uint32_t(device_id), uint32_t(content_type),

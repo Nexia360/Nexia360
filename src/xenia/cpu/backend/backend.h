@@ -98,6 +98,7 @@ class Backend {
   // compiled to, for a guest that has since written other code there. The
   // thread that wrote the code is rarely the one that runs it.
   virtual void InvalidateDynamicCalls(uint32_t start, uint32_t end) {}
+  virtual void ClearReservations() {}
 
   // Extra stackpoint records for a guest thread that runs on more than one
   // host stack, or null from a backend that keeps none. Swapping exchanges the

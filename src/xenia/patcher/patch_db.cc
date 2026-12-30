@@ -41,7 +41,7 @@ void PatchDB::LoadPatches() {
     // extension
     if (!std::regex_match(path_to_utf8(patch_file.name),
                           patch_filename_regex_)) {
-      XELOGE("PatchDB: Skipped loading file {} due to incorrect filename",
+      XELOGI("PatchDB: Skipped loading file {} due to incorrect filename",
              patch_file.name);
       continue;
     }

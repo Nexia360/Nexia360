@@ -144,6 +144,7 @@ class CodeCacheBase : public CodeCache {
     if (!indirection_table_base_) {
       return;
     }
+    auto global_lock = global_critical_region_.Acquire();
     const std::pair<uint32_t, uint32_t> range(guest_low, guest_high);
     if (std::find(committed_ranges_.begin(), committed_ranges_.end(), range) ==
         committed_ranges_.end()) {
@@ -196,6 +197,12 @@ class CodeCacheBase : public CodeCache {
           generated_code_write_base_ + generated_code_offset_;
 
       size_t high_mark = generated_code_offset_;
+      if (high_mark > kGeneratedCodeSize) {
+        xe::FatalError(fmt::format(
+            "The translated code cache is full ({} MB). The game has "
+            "rewritten its own code more times than fits in one session.",
+            kGeneratedCodeSize >> 20));
+      }
 
       {
         std::lock_guard<xe_mutex> map_lock(generated_code_map_mutex_);
@@ -243,6 +250,12 @@ class CodeCacheBase : public CodeCache {
       data_address = generated_code_write_base_ + generated_code_offset_;
       generated_code_offset_ += xe::round_up(length, 16);
       high_mark = generated_code_offset_;
+      if (high_mark > kGeneratedCodeSize) {
+        xe::FatalError(fmt::format(
+            "The translated code cache is full ({} MB). The game has "
+            "rewritten its own code more times than fits in one session.",
+            kGeneratedCodeSize >> 20));
+      }
     }
     EnsureCommitted(high_mark);
     std::memcpy(data_address, data, length);
@@ -349,6 +362,22 @@ class CodeCacheBase : public CodeCache {
     self().OnFlush();
     return flushed;
   }
+
+  void ForgetFunctions(
+      const std::unordered_set<const GuestFunction*>& functions) override {
+    if (functions.empty()) {
+      return;
+    }
+    std::lock_guard<xe_mutex> map_lock(generated_code_map_mutex_);
+    for (auto& entry : generated_code_map_) {
+      if (entry.second && functions.count(entry.second)) {
+        entry.second = nullptr;
+      }
+    }
+  }
+
+  void LockForSuspend() override { generated_code_map_mutex_.lock(); }
+  void UnlockForSuspend() override { generated_code_map_mutex_.unlock(); }
 
   void OnMarkReserved() {}
   void OnFlush() {}
@@ -475,17 +504,27 @@ class CodeCacheBase : public CodeCache {
         break;
       }
       new_commit_mark = old_commit_mark + 16_MiB;
+      bool committed;
       if (generated_code_execute_base_ == generated_code_write_base_) {
-        xe::memory::AllocFixed(generated_code_execute_base_, new_commit_mark,
-                               xe::memory::AllocationType::kCommit,
-                               xe::memory::PageAccess::kExecuteReadWrite);
+        committed = xe::memory::AllocFixed(
+                        generated_code_execute_base_, new_commit_mark,
+                        xe::memory::AllocationType::kCommit,
+                        xe::memory::PageAccess::kExecuteReadWrite) != nullptr;
       } else {
-        xe::memory::AllocFixed(generated_code_execute_base_, new_commit_mark,
-                               xe::memory::AllocationType::kCommit,
-                               xe::memory::PageAccess::kExecuteReadOnly);
-        xe::memory::AllocFixed(generated_code_write_base_, new_commit_mark,
-                               xe::memory::AllocationType::kCommit,
-                               xe::memory::PageAccess::kReadWrite);
+        committed = xe::memory::AllocFixed(
+                        generated_code_execute_base_, new_commit_mark,
+                        xe::memory::AllocationType::kCommit,
+                        xe::memory::PageAccess::kExecuteReadOnly) != nullptr &&
+                    xe::memory::AllocFixed(
+                        generated_code_write_base_, new_commit_mark,
+                        xe::memory::AllocationType::kCommit,
+                        xe::memory::PageAccess::kReadWrite) != nullptr;
+      }
+      if (!committed) {
+        xe::FatalError(fmt::format(
+            "Could not commit {} MB for translated code. The system is out "
+            "of memory.",
+            new_commit_mark >> 20));
       }
     } while (generated_code_commit_mark_.compare_exchange_weak(
         old_commit_mark, new_commit_mark));

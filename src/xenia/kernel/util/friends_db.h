@@ -47,6 +47,14 @@ struct SeenPlayerRecord {
   int64_t last_seen_utc = 0;
 };
 
+struct PlayerCardRecord {
+  std::string gamertag;
+  float rep = 0.0f;
+  uint32_t gamerscore = 0;
+  std::string zone;
+  std::vector<uint8_t> gamerpic;
+};
+
 // Per-profile friends list backed by <storage_root>/friends.sqlite.
 //
 // Friends used to live in the global `friends_xuids` cvar, which every profile
@@ -114,6 +122,13 @@ class FriendsDB {
 
   // Most recently seen first. `limit` of 0 means every row.
   std::vector<SeenPlayerRecord> GetSeenPlayers(size_t limit = 0) const;
+
+  std::string GetKnownGamertag(uint64_t owner_xuid, uint64_t xuid) const;
+
+  bool SetPlayerCard(uint64_t xuid, const PlayerCardRecord& card);
+  std::optional<PlayerCardRecord> GetPlayerCard(uint64_t xuid) const;
+  std::vector<uint64_t> GetFriendsWithOldCards(uint64_t owner_xuid,
+                                               int64_t max_age_seconds) const;
 
  private:
   bool Exec(const char* sql);

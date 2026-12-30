@@ -196,6 +196,11 @@ class UserTracker {
 
   std::vector<std::string> GetPlayingWith(UserProfile* user);
 
+  void RefreshFriendCards(uint64_t xuid);
+
+  std::mutex friend_cards_mutex_;
+  std::set<uint64_t> friend_cards_tried_;
+
   std::mutex playing_with_mutex_;
   std::set<uint64_t> playing_with_xuids_;
   std::map<uint64_t, std::string> playing_with_gamertags_;

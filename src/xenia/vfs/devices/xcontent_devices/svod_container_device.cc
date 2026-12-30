@@ -357,7 +357,7 @@ XContentContainerDevice::Result SvodContainerDevice::SetNormalLayout(
     svod_base_offset_ = 0x0000;
     magic_offset = 0x2000;
     svod_layout_ = SvodLayoutType::kMultipleFiles;
-    XELOGE(
+    XELOGI(
         "SVOD is not a single file, but the magic block was found at "
         "0x2000.");
   }

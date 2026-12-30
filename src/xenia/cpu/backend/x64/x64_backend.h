@@ -205,6 +205,7 @@ class X64Backend : public Backend {
   virtual void DeinitializeBackendContext(void* ctx) override;
   virtual void PrepareForReentry(void* ctx) override;
   virtual void InvalidateDynamicCalls(uint32_t start, uint32_t end) override;
+  virtual void ClearReservations() override;
   static X64BackendStackpoint* AllocStackpoints();
   void* CreateStackpointState() override;
   void DestroyStackpointState(void* state) override;

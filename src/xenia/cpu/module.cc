@@ -117,22 +117,18 @@ Symbol::Status Module::DeclareVariable(uint32_t address, Symbol** out_symbol) {
 
 Symbol::Status Module::DefineSymbol(Symbol* symbol) {
   auto global_lock = global_critical_region_.Acquire();
-  Symbol::Status status;
-  if (symbol->status() == Symbol::Status::kDeclared) {
+  while (symbol->status() == Symbol::Status::kDefining) {
+    // Still defining, so spin.
+    global_lock.unlock();
+    // TODO(benvanik): sleep for less time?
+    xe::threading::Sleep(std::chrono::microseconds(100));
+    global_lock.lock();
+  }
+  Symbol::Status status = symbol->status();
+  if (status == Symbol::Status::kDeclared) {
     // Declared but undefined, so request caller define it.
     symbol->set_status(Symbol::Status::kDefining);
     status = Symbol::Status::kNew;
-  } else if (symbol->status() == Symbol::Status::kDefining) {
-    // Still defining, so spin.
-    do {
-      global_lock.unlock();
-      // TODO(benvanik): sleep for less time?
-      xe::threading::Sleep(std::chrono::microseconds(100));
-      global_lock.lock();
-    } while (symbol->status() == Symbol::Status::kDefining);
-    status = symbol->status();
-  } else {
-    status = symbol->status();
   }
   global_lock.unlock();
   return status;

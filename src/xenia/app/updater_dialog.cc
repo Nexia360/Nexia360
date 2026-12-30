@@ -824,7 +824,7 @@ void UpdaterCompletionDialog::OnDraw(ImGuiIO& io) {
               CopyFilePathToClipboard(update_log_path.wstring());
 
           if (!copy_success) {
-            XELOGE(
+            XELOGI(
                 "Failed to copy file to clipboard. Copying the text instead.");
             ImGui::SetClipboardText(buffer.str().c_str());
           }

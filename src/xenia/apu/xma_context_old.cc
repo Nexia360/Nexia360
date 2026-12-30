@@ -507,7 +507,7 @@ void XmaContextOld::Decode(XMA_CONTEXT_DATA* data) {
           // No more frames.
           SwapInputBuffer(data);
           // TODO partial frames? end?
-          XELOGE("XmaContext {}: TODO partial frames? end?", id());
+          XELOGI("XmaContext {}: TODO partial frames? end?", id());
           assert_always("TODO");
           return;
         } else {

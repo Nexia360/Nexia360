@@ -37,7 +37,7 @@ GamercardFromXUIDUI::GamercardFromXUIDUI(xe::ui::ImGuiDrawer* imgui_drawer,
       const auto friend_info =
           kernel_state()->friends_manager()->GetFriend(profile_->xuid(), xuid);
 
-      presence_.Gamertag("Nexia User");
+      presence_.XUID(xuid_);
       presence_.RichPresence(xe::to_utf16("Unknown"));
 
       if (friend_info.has_value()) {
@@ -55,20 +55,6 @@ GamercardFromXUIDUI::GamercardFromXUIDUI(xe::ui::ImGuiDrawer* imgui_drawer,
         kernel_state()->presence_manager()->GetFriendsPresence(profile_->xuid(),
                                                                {xuid_});
 
-    const uint64_t owner_xuid = profile_->xuid();
-
-    immediate_gamerpic_ =
-        std::async(std::launch::async, [owner_xuid, xuid, imgui_drawer]() {
-          // Served from friends.sqlite when it is there, downloaded and
-          // cached when it is not, and whatever is cached when offline.
-          const auto gamerpic = GetFriendGamerpic(owner_xuid, xuid, false);
-
-          std::shared_ptr<xe::ui::ImmediateTexture> shared_gamerpic =
-              std::move(imgui_drawer->LoadImGuiIcon({gamerpic}));
-
-          return shared_gamerpic;
-        });
-
     presence_.XUID(xuid_);
 
     // GetFriendsPresence hands back a null object when the profile lookup
@@ -81,6 +67,32 @@ GamercardFromXUIDUI::GamercardFromXUIDUI(xe::ui::ImGuiDrawer* imgui_drawer,
         presence_.RichPresence(profile_->GetPresenceString());
       }
     }
+  }
+
+  if (presence_.Gamertag().empty()) {
+    auto* db = kernel_state()->xam_state()->friends_db();
+    std::string gamertag;
+    if (is_self) {
+      gamertag = profile_->name();
+    } else if (db && db->is_open()) {
+      gamertag = db->GetKnownGamertag(profile_->xuid(), xuid_);
+    }
+    presence_.Gamertag(gamertag.empty() ? "Nexia User" : gamertag);
+  }
+
+  if (!is_self) {
+    const uint64_t owner_xuid = profile_->xuid();
+
+    immediate_gamerpic_ = std::async(
+        std::launch::async,
+        [owner_xuid, xuid,
+         imgui_drawer]() -> std::shared_ptr<xe::ui::ImmediateTexture> {
+          const auto gamerpic = GetFriendGamerpic(owner_xuid, xuid, false);
+          if (gamerpic.empty()) {
+            return nullptr;
+          }
+          return imgui_drawer->LoadImGuiIcon({gamerpic});
+        });
   }
 
   if (is_self) {

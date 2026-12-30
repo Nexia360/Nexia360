@@ -181,10 +181,10 @@ static IMMDevice* WasapiFindDevice(IMMDeviceEnumerator* e, bool capture,
       }
       col->Release();
     }
-    XELOGE("VoiceChat: {} '{}' not present, using system default",
+    XELOGI("VoiceChat: {} '{}' not present, using system default",
            capture ? "mic" : "output", name);
     for (const auto& n : WasapiEnumerate(capture)) {
-      XELOGE("VoiceChat: available {}: '{}'", capture ? "mic" : "output", n);
+      XELOGI("VoiceChat: available {}: '{}'", capture ? "mic" : "output", n);
     }
   }
   IMMDevice* dev = nullptr;
@@ -702,10 +702,10 @@ void VoiceChat::OpenCaptureLocked() {
   const char* dev = mic_name_.empty() ? nullptr : mic_name_.c_str();
   capture_device_ = SDL_OpenAudioDevice(dev, 1, &want, &have, 0);
   if (!capture_device_ && dev) {
-    XELOGE("VoiceChat: mic '{}' open failed ({}), using system default",
+    XELOGI("VoiceChat: mic '{}' open failed ({}), using system default",
            mic_name_, SDL_GetError());
     for (const auto& n : Enumerate(1)) {
-      XELOGE("VoiceChat: available mic: '{}'", n);
+      XELOGI("VoiceChat: available mic: '{}'", n);
     }
     capture_device_ = SDL_OpenAudioDevice(nullptr, 1, &want, &have, 0);
   }
@@ -736,10 +736,10 @@ void VoiceChat::OpenPlaybackLocked() {
   const char* dev = output_name_.empty() ? nullptr : output_name_.c_str();
   playback_device_ = SDL_OpenAudioDevice(dev, 0, &want, &have, 0);
   if (!playback_device_ && dev) {
-    XELOGE("VoiceChat: output '{}' open failed ({}), using system default",
+    XELOGI("VoiceChat: output '{}' open failed ({}), using system default",
            output_name_, SDL_GetError());
     for (const auto& n : Enumerate(0)) {
-      XELOGE("VoiceChat: available output: '{}'", n);
+      XELOGI("VoiceChat: available output: '{}'", n);
     }
     playback_device_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
   }

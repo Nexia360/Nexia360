@@ -982,6 +982,8 @@ class DxbcShaderTranslator : public ShaderTranslator {
   void CloseInstructionPredication();
   void JumpToLabel(uint32_t address);
 
+  void TextureBorderColorFrac(const ParsedTextureFetchInstruction& instr);
+
   uint32_t FindOrAddTextureBinding(uint32_t fetch_constant,
                                    xenos::FetchOpDimension dimension,
                                    bool is_signed);

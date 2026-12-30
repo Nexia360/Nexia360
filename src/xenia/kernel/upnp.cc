@@ -88,7 +88,7 @@ UPNPDev* UPnP::DiscoverUPnPDevices() {
   UPNPDev* device_list = upnpDiscover(2000, nullptr, nullptr, 0, 0, 2, &error);
 
   if (error) {
-    XELOGE("{}: error code: {}", __func__, error);
+    XELOGI("{}: error code: {}", __func__, error);
     return nullptr;
   }
 
@@ -103,7 +103,7 @@ std::optional<std::string> UPnP::DiscoverValidIGD() {
   UPNPDev* device_list = DiscoverUPnPDevices();
 
   if (!device_list) {
-    XELOGE("{}: No UPnP devices were found", __func__);
+    XELOGI("{}: No UPnP devices were found", __func__);
     return std::nullopt;
   }
 
@@ -252,7 +252,7 @@ int32_t UPnP::RemovePort(uint16_t port, std::string protocol) {
   const auto& port_mapping = port_bindings_.at(protocol);
 
   if (!port_mapping.contains(port)) {
-    XELOGE("Tried to unbind port mapping {} to IGD({}) but it isn't bound",
+    XELOGI("Tried to unbind port mapping {} to IGD({}) but it isn't bound",
            port, protocol);
     return UPNPCOMMAND_UNKNOWN_ERROR;
   }
@@ -279,7 +279,7 @@ int32_t UPnP::RemovePort(uint16_t port, std::string protocol) {
     port_bindings_.erase(protocol);
   }
 
-  XELOGE("Successfully deleted port mapping {} to IGD:{}({})", port, port,
+  XELOGI("Successfully deleted port mapping {} to IGD:{}({})", port, port,
          protocol);
 
   return result;

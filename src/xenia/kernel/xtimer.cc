@@ -59,26 +59,34 @@ static xe::chrono::WinSystemClock::time_point HostDueTime(int64_t due_time) {
 }
 
 static xe::chrono::WinSystemClock::time_point ClockTickDueTime(
-    int64_t due_time) {
+    int64_t due_time, bool from_last_expiry, uint64_t* last_expiry) {
   using xe::chrono::WinSystemClock;
   using xe::chrono::XSystemClock;
   constexpr uint64_t kTick = 10000;
+  constexpr uint64_t kMaxCatchUp = 100 * kTick;
   const uint64_t now = XSystemClock::to_file_time(XSystemClock::now());
-  const uint64_t last_tick = now - now % kTick;
+  uint64_t last_tick = now - now % kTick;
+  if (from_last_expiry && *last_expiry < last_tick &&
+      last_tick - *last_expiry <= kMaxCatchUp) {
+    last_tick = *last_expiry;
+  }
   const uint64_t due = due_time < 0
                            ? last_tick + (0 - static_cast<uint64_t>(due_time))
                            : static_cast<uint64_t>(due_time);
   const uint64_t expiry = due > last_tick ? xe::round_up(due, kTick) : now;
+  *last_expiry = expiry - expiry % kTick;
   return std::max(
       date::clock_cast<WinSystemClock>(XSystemClock::from_file_time(expiry)),
       WinSystemClock::now());
 }
 
 X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
-                          std::function<void()> expired) {
+                          std::function<void()> expired,
+                          bool from_last_expiry) {
   std::lock_guard<std::mutex> lock(timer_lock_);
   period_ms = Clock::ScaleGuestDurationMillis(period_ms);
-  const auto due_tp = ClockTickDueTime(due_time);
+  const auto due_tp =
+      ClockTickDueTime(due_time, from_last_expiry, &last_expiry_);
   const bool result =
       period_ms
           ? timer_->SetRepeatingAt(due_tp, std::chrono::milliseconds(period_ms),
@@ -155,6 +163,13 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
 X_STATUS XTimer::Cancel() {
   std::lock_guard<std::mutex> lock(timer_lock_);
   return timer_->Cancel() ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+}
+
+void XTimer::CancelForTeardown() {
+  std::unique_lock<std::mutex> lock(timer_lock_, std::try_to_lock);
+  if (lock.owns_lock() && timer_) {
+    timer_->Cancel();
+  }
 }
 
 }  // namespace kernel

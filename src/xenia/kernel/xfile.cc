@@ -14,6 +14,7 @@
 #include "xenia/vfs/virtual_file_system.h"
 
 #include "xenia/base/byte_stream.h"
+#include "xenia/base/stall_meter.h"
 #include "xenia/kernel/kernel_state.h"
 
 namespace xe {
@@ -110,6 +111,7 @@ X_STATUS XFile::Read(uint32_t buffer_guest_address, uint32_t buffer_length,
                      uint64_t byte_offset, uint32_t* out_bytes_read,
                      uint32_t apc_context, bool notify_completion,
                      bool* out_pending) {
+  stall_meter::Timer timer(stall_meter::kFileRead);
   std::lock_guard<std::mutex> lock(file_lock_);
   return ReadInternal(buffer_guest_address, buffer_length, byte_offset,
                       out_bytes_read, apc_context, notify_completion,

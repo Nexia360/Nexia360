@@ -867,9 +867,7 @@ std::vector<XCONTENT_DATA_INTERNAL> ContentManager::ListContent(
             if (!content_data.content_size) {
               content_data.content_size = PackageSizeOnDisk(entry.path());
             }
-            // Temporary: which enumeration the dashboard's installed list
-            // makes, and that the library reaches it.
-            XELOGE(
+            XELOGD(
                 "[xna-overlay] {:016X} '{}' file '{}' {} bytes (asked type "
                 "{:08X})",
                 user_xuid, xe::to_utf8(content_data.display_name()),
@@ -952,7 +950,7 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name,
   // Ensure that parent path exists
   std::filesystem::create_directories(package_path.parent_path());
 
-  XELOGE("[content-create] {} type {:08X} '{}' for title {:08X} -> {}",
+  XELOGI("[content-create] {} type {:08X} '{}' for title {:08X} -> {}",
          root_name, static_cast<uint32_t>(data.content_type.get()),
          data.file_name(), kernel_state_->title_id(),
          xe::path_to_utf8(package_path));
@@ -1195,7 +1193,7 @@ X_RESULT ContentManager::DeleteContent(const uint64_t xuid,
   }
 
   auto package_path = ResolvePackagePath(xuid, data);
-  XELOGE("[vfs-delete] DeleteContent xuid {:016X} type {:08X} -> {}", xuid,
+  XELOGI("[vfs-delete] DeleteContent xuid {:016X} type {:08X} -> {}", xuid,
          static_cast<uint32_t>(data.content_type.get()),
          xe::path_to_utf8(package_path));
   std::error_code ec;

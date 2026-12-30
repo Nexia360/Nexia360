@@ -11,8 +11,10 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <climits>
 #include <cstring>
+#include <vector>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/assert.h"
@@ -671,7 +673,12 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
 
   auto fn = thread_state->processor()->ResolveFunction(
       static_cast<uint32_t>(target_address));
-  assert_not_null(fn);
+  if (!fn) {
+    XELOGE("No guest code at {:08X} for a call, lr {:08X}",
+           static_cast<uint32_t>(target_address),
+           static_cast<uint32_t>(guest_context->lr));
+    return 0;
+  }
   auto x64_fn = static_cast<X64Function*>(fn);
   uint64_t addr = reinterpret_cast<uint64_t>(x64_fn->machine_code());
 
@@ -814,16 +821,30 @@ static uint64_t ResolveDynamicFunction(void* raw_context,
                                        bool direct = false) {
   auto guest_context = reinterpret_cast<ppc::PPCContext_s*>(raw_context);
   bool is_return_site = false;
+  {
+    auto tb = static_cast<X64Backend*>(guest_context->processor->backend())
+                  ->BackendContextForGuestContext(raw_context);
+    XELOGD(
+        "[dyn-resolve] target {:08X} pops {} direct {} lr {:08X} r1 {:08X} "
+        "depth {}",
+        static_cast<uint32_t>(target_address), pending_pops, direct,
+        uint32_t(guest_context->lr), uint32_t(guest_context->r[1]),
+        tb->current_stackpoint_depth);
+  }
   if (!direct) {
     if (uint64_t return_address = ResolveDynamicReturn(
             guest_context, static_cast<uint32_t>(target_address), pending_pops,
             &is_return_site)) {
+      XELOGD("[dyn-resolve]   -> live return into body {:016X}",
+             return_address);
       static_cast<X64Backend*>(guest_context->processor->backend())
           ->BackendContextForGuestContext(raw_context)
           ->dynamic_target_in_body = 1;
       return return_address;
     }
   }
+  const uint64_t sweep_generation =
+      guest_context->processor->sweep_generation();
   auto function = guest_context->processor->ResolveFunction(
       static_cast<uint32_t>(target_address));
   bool redirected = false;
@@ -839,8 +860,9 @@ static uint64_t ResolveDynamicFunction(void* raw_context,
     }
   }
   if (!function || !function->is_guest()) {
-    XELOGE("No guest code at {:08X} for a dynamic call",
-           static_cast<uint32_t>(target_address));
+    XELOGE("No guest code at {:08X} for a dynamic call, lr {:08X}",
+           static_cast<uint32_t>(target_address),
+           static_cast<uint32_t>(guest_context->lr));
     return 0;
   }
   const uint64_t host_address = reinterpret_cast<uint64_t>(
@@ -852,6 +874,10 @@ static uint64_t ResolveDynamicFunction(void* raw_context,
   }
   auto backend = static_cast<X64Backend*>(guest_context->processor->backend());
   auto bctx = backend->BackendContextForGuestContext(raw_context);
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  if (guest_context->processor->sweep_generation() != sweep_generation) {
+    return host_address;
+  }
   if (!bctx->dynamic_call_cache) {
     bctx->dynamic_call_cache =
         new X64DynamicCallCacheEntry[kX64DynamicCallCacheSize];
@@ -862,6 +888,8 @@ static uint64_t ResolveDynamicFunction(void* raw_context,
   // An unwind lands at an address only valid for the frame it found and is
   // never cached. A return site's entry has a branch look for a live frame
   // first.
+  XELOGD("[dyn-resolve]   -> function {:08X} host {:016X} return_site {}",
+         function->address(), host_address, is_return_site);
   auto& entry = bctx->dynamic_call_cache[X64DynamicCallCacheIndex(
       static_cast<uint32_t>(target_address))];
   entry.host_address = host_address;
@@ -927,6 +955,11 @@ static uint64_t ResolveCachedReturnSite(void* raw_context,
       entry.kind != kX64DynamicCallReturnSite || !cached_address) {
     return ResolveDynamicFunction(raw_context, target_address, pending_pops);
   }
+  XELOGD(
+      "[dyn-resolve] cached return site {:08X} -> function host {:016X} "
+      "(no live frame) lr {:08X} r1 {:08X} depth {}",
+      target, cached_address, uint32_t(guest_context->lr),
+      uint32_t(guest_context->r[1]), bctx->current_stackpoint_depth);
   return cached_address;
 }
 
@@ -2242,6 +2275,71 @@ Xbyak::Address X64Emitter::GetBackendFlagsPtr() const {
 }
 
 void X64Emitter::HandleStackpointOverflowError(ppc::PPCContext* context) {
+  if (xe::logging::ShouldLog(xe::LogLevel::Debug)) {
+    auto backend = static_cast<X64Backend*>(context->processor->backend());
+    X64BackendContext* bctx = backend->BackendContextForGuestContext(context);
+    const uint32_t depth = bctx->current_stackpoint_depth;
+    XELOGD("Stackpoint overflow: depth {} lr {:08X} r1 {:08X} ctr {:08X}",
+           depth, uint32_t(context->lr), uint32_t(context->r[1]),
+           uint32_t(context->ctr));
+    struct Entry {
+      uint32_t ret, stack, count;
+    };
+    std::vector<Entry> hist;
+    const uint32_t n = std::min<uint32_t>(
+        depth, static_cast<uint32_t>(cvars::max_stackpoints));
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto& sp = bctx->stackpoints[i];
+      bool found = false;
+      for (auto& e : hist) {
+        if (e.ret == sp.guest_return_address_) {
+          ++e.count;
+          found = true;
+          break;
+        }
+      }
+      if (!found && hist.size() < 4096) {
+        hist.push_back({sp.guest_return_address_, sp.guest_stack_, 1});
+      }
+    }
+    std::sort(hist.begin(), hist.end(),
+              [](const Entry& a, const Entry& b) { return a.count > b.count; });
+    for (size_t i = 0; i < hist.size() && i < 32; ++i) {
+      XELOGD("  ret {:08X} x{} (first r1 {:08X})", hist[i].ret, hist[i].count,
+             hist[i].stack);
+    }
+    for (uint32_t i = 0; i < n && i < 48; ++i) {
+      const auto& sp = bctx->stackpoints[i];
+      XELOGD("  bottom[{}] ret {:08X} r1 {:08X} host {:016X}", i,
+             sp.guest_return_address_, sp.guest_stack_, sp.host_stack_);
+    }
+    for (uint32_t i = n > 48 ? n - 48 : 0; i < n; ++i) {
+      const auto& sp = bctx->stackpoints[i];
+      uint32_t caller_fn = 0, caller_guest = 0, self_fn = 0;
+      uint64_t host_ret = 0;
+      if (i > 0) {
+        host_ret = *reinterpret_cast<const uint64_t*>(
+            bctx->stackpoints[i - 1].host_stack_ - sizeof(uint64_t));
+        if (auto f = backend->code_cache()->LookupFunction(host_ret)) {
+          caller_fn = f->address();
+          caller_guest = f->MapMachineCodeToGuestAddress(host_ret);
+        }
+      }
+      if (i + 1 < n) {
+        const uint64_t own_ret = *reinterpret_cast<const uint64_t*>(
+            sp.host_stack_ - sizeof(uint64_t));
+        if (auto f = backend->code_cache()->LookupFunction(own_ret)) {
+          self_fn = f->address();
+        }
+      }
+      XELOGD(
+          "  top[{}] ret {:08X} r1 {:08X} host {:016X} | entered from fn "
+          "{:08X} at {:08X} (host {:016X}) | frame fn {:08X}",
+          i, sp.guest_return_address_, sp.guest_stack_, sp.host_stack_,
+          caller_fn, caller_guest, host_ret, self_fn);
+    }
+    FlushLog();
+  }
   if (debugging::IsDebuggerAttached()) {
     debugging::Break();
   }

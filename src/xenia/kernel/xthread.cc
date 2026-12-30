@@ -1141,7 +1141,13 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
          handle(), thread_id_, caller ? caller->handle() : 0,
          uint32_t(guest_thread->suspend_count));
 
-  if (thread_->Suspend(&unused_host_suspend_count)) {
+  bool suspended;
+  {
+    auto global_lock = xe::global_critical_region::AcquireDirect();
+    suspended = kernel_state()->processor()->SuspendThreadSafely(
+        thread(), &unused_host_suspend_count);
+  }
+  if (suspended) {
     return X_STATUS_SUCCESS;
   } else {
     return X_STATUS_UNSUCCESSFUL;

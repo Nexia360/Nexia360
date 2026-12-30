@@ -257,7 +257,7 @@ bool NexiaTransport::TryStartUdp() {
 }
 
 void NexiaTransport::ReestablishUdp() {
-  XELOGE(
+  XELOGI(
       "NexiaTransport: nothing from the relay in {}ms - rebuilding the UDP "
       "link",
       NowMs() - last_recv_ms_.load());
@@ -707,7 +707,7 @@ void NexiaTransport::ConsumeUdpDatagram(const uint8_t* data, size_t size) {
   // a piece is affected - never the ones after it.
   for (auto it = udp_pending_.begin(); it != udp_pending_.end();) {
     if (now - it->second.first_seen_ms >= kUdpReassemblyTimeoutMs) {
-      XELOGE("NexiaTransport: frame {} incomplete after {}ms - pieces dropped",
+      XELOGI("NexiaTransport: frame {} incomplete after {}ms - pieces dropped",
              it->first, now - it->second.first_seen_ms);
       it = udp_pending_.erase(it);
     } else {

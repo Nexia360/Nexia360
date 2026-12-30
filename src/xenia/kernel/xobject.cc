@@ -9,7 +9,10 @@
 
 #include "xenia/kernel/xobject.h"
 
+#include <algorithm>
+
 #include "xenia/base/byte_stream.h"
+#include "xenia/base/clock.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
@@ -216,8 +219,34 @@ void XObject::SetAttributes(uint32_t obj_attributes_ptr) {
   }
 }
 
+void XObject::ReleaseReinitializedNative(KernelState* kernel_state,
+                                         X_DISPATCH_HEADER* header,
+                                         uint32_t guest_address) {
+  if (header->wait_list.flink_ptr != kXObjSignature) {
+    return;
+  }
+  auto global_lock = xe::global_critical_region::AcquireDirect();
+  XObject* previous = kernel_state->object_table()->LookupNativeObject(
+      header->wait_list.blink_ptr, guest_address);
+  if (!previous) {
+    return;
+  }
+  if (previous->type() == XObject::Type::Event ||
+      previous->type() == XObject::Type::Semaphore) {
+    previous->ReleaseHandle();
+  }
+  previous->Release();
+}
+
 uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
-  if (timeout_ticks > 0) {
+  if (timeout_ticks > UINT32_MAX) {
+    const int64_t now = static_cast<int64_t>(Clock::QueryGuestSystemTime());
+    if (timeout_ticks <= now) {
+      return 0;
+    }
+    return static_cast<uint32_t>(
+        std::min<int64_t>((timeout_ticks - now) / 10000, UINT32_MAX - 1));
+  } else if (timeout_ticks > 0) {
     // NetDll_WSAWaitForMultipleEvents provides timeout in form of MS.
     return (uint32_t)timeout_ticks;
   } else if (timeout_ticks < 0) {
@@ -604,7 +633,7 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
     result = kernel_state->object_table()->LookupNativeObject(
         handle, kernel_state->memory()->HostToGuestVirtual(native_ptr));
     if (result && !MatchesDispatchType(result->type(), as_type)) {
-      XELOGE(
+      XELOGI(
           "XObject::GetNativeObject: stale handle {:08X} at {:08X} is a {} "
           "now, not dispatch type {} - treating as uninitialized",
           handle, kernel_state->memory()->HostToGuestVirtual(native_ptr),

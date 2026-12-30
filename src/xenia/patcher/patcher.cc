@@ -28,7 +28,7 @@ void Patcher::ApplyPatchesForTitle(Memory* memory, const uint32_t title_id,
       if (!patchEntry.is_enabled) {
         continue;
       }
-      XELOGE("Patcher: Applying patch for: {}({:08X}) - {}",
+      XELOGI("Patcher: Applying patch for: {}({:08X}) - {}",
              patchFile.title_name, patchFile.title_id, patchEntry.patch_name);
       ApplyPatch(memory, &patchEntry);
     }

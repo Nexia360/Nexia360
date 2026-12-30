@@ -1424,7 +1424,8 @@ void ParseTextureFetchInstruction(const TextureFetchInstruction& op,
       opcode_info.override_component_count
           ? opcode_info.override_component_count
           : xenos::GetFetchOpDimensionComponentCount(op.dimension());
-  if (op.opcode() == FetchOpcode::kTextureFetch &&
+  if ((op.opcode() == FetchOpcode::kTextureFetch ||
+       op.opcode() == FetchOpcode::kGetTextureBorderColorFrac) &&
       op.dimension() == xenos::FetchOpDimension::k1D) {
     uint32_t src_swizzle = op.src_swizzle();
     uint32_t src_select_x = src_swizzle & 0x3;

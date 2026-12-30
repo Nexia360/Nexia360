@@ -25,6 +25,10 @@ class X64Function : public GuestFunction {
 
   uint8_t* machine_code() const override { return machine_code_; }
   size_t machine_code_length() const override { return machine_code_length_; }
+  void ClearMachineCode() override {
+    machine_code_ = nullptr;
+    machine_code_length_ = 0;
+  }
   // The bytes its frame takes below the return address.
   size_t stack_size() const { return stack_size_; }
 

@@ -1903,6 +1903,39 @@ std::vector<std::string> UserTracker::GetPlayingWith(UserProfile* user) {
   return gamertags;
 }
 
+void UserTracker::RefreshFriendCards(uint64_t xuid) {
+  auto* db = kernel_state()->xam_state()->friends_db();
+  if (!db || !db->is_open()) {
+    return;
+  }
+
+  constexpr int64_t kMaxAgeSeconds = 24 * 60 * 60;
+  constexpr size_t kCardsPerPass = 2;
+
+  std::vector<uint64_t> due;
+  {
+    std::lock_guard<std::mutex> lock(friend_cards_mutex_);
+    for (const uint64_t friend_xuid :
+         db->GetFriendsWithOldCards(xuid, kMaxAgeSeconds)) {
+      if (due.size() >= kCardsPerPass) {
+        break;
+      }
+      if (friend_cards_tried_.insert(friend_xuid).second) {
+        due.push_back(friend_xuid);
+      }
+    }
+  }
+
+  for (const uint64_t friend_xuid : due) {
+    const auto card =
+        kernel_state()->GetXboxLiveAPI()->GetPlayerCard(friend_xuid);
+    if (card.has_value()) {
+      kernel_state()->friends_manager()->NameFriend(xuid, friend_xuid,
+                                                    card->gamertag);
+    }
+  }
+}
+
 // Should periodic maintenance be per-user or all users?
 void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
   if (!kernel_state()->emulator()->is_title_open()) {
@@ -2098,6 +2131,7 @@ void UserTracker::PeriodicMaintenance(uint64_t xuid, size_t iteration_count) {
   //  Check every 3nd iteration to reduce backend requests.
   if (!(iteration_count % 3)) {
     presence_manager->SyncPresence(xuid);
+    RefreshFriendCards(user->xuid());
 
     // Pick up game invites addressed to us. The hub clears each invite as it
     // hands it over, so this is the only chance to act on one - stash it as the

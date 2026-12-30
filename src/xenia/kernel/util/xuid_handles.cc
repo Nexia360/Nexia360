@@ -94,7 +94,7 @@ uint32_t HandleForXuid(uint64_t xuid) {
     }
 
     if (attempt) {
-      XELOGE("Transport: handle {:08X} collision - {:016X} moved to {:08X}",
+      XELOGI("Transport: handle {:08X} collision - {:016X} moved to {:08X}",
              xe::byte_swap(XuidToHandle(xuid)), xuid, xe::byte_swap(handle));
     }
 

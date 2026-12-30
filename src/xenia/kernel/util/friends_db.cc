@@ -15,6 +15,7 @@
 
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
+#include "xenia/kernel/util/sqlite_recovery.h"
 
 namespace xe {
 namespace kernel {
@@ -31,17 +32,13 @@ int64_t NowUtc() {
 // finalized, and every early return below would otherwise need to remember.
 class Stmt {
  public:
-  Stmt(sqlite3* db, const char* sql) {
+  Stmt(sqlite3* db, const char* sql) : db_(db) {
     if (sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr) != SQLITE_OK) {
-      XELOGE("FriendsDB: prepare failed: {} ({})", sqlite3_errmsg(db), sql);
+      sqlite_recovery::LogError("FriendsDB", db, sql);
       stmt_ = nullptr;
     }
   }
-  ~Stmt() {
-    if (stmt_) {
-      sqlite3_finalize(stmt_);
-    }
-  }
+  ~Stmt() { sqlite_recovery::Finalize("FriendsDB", db_, stmt_); }
 
   Stmt(const Stmt&) = delete;
   Stmt& operator=(const Stmt&) = delete;
@@ -50,6 +47,7 @@ class Stmt {
   operator bool() const { return stmt_ != nullptr; }
 
  private:
+  sqlite3* db_ = nullptr;
   sqlite3_stmt* stmt_ = nullptr;
 };
 
@@ -80,13 +78,7 @@ FriendsDB::~FriendsDB() {
 }
 
 bool FriendsDB::Exec(const char* sql) {
-  char* error = nullptr;
-  if (sqlite3_exec(db_, sql, nullptr, nullptr, &error) != SQLITE_OK) {
-    XELOGE("FriendsDB: {}", error ? error : "unknown error");
-    sqlite3_free(error);
-    return false;
-  }
-  return true;
+  return sqlite_recovery::Exec("FriendsDB", db_, sql);
 }
 
 bool FriendsDB::Open(const std::filesystem::path& path) {
@@ -96,26 +88,11 @@ bool FriendsDB::Open(const std::filesystem::path& path) {
     return true;
   }
 
-  std::error_code ec;
-  std::filesystem::create_directories(path.parent_path(), ec);
-
-  // sqlite takes a UTF-8 path on every platform; std::filesystem on Windows
-  // hands back UTF-16, so convert rather than passing native characters.
-  const std::string utf8_path = xe::path_to_utf8(path);
-
-  if (sqlite3_open(utf8_path.c_str(), &db_) != SQLITE_OK) {
-    XELOGE("FriendsDB: could not open {}: {}", utf8_path,
-           db_ ? sqlite3_errmsg(db_) : "out of memory");
-    if (db_) {
-      sqlite3_close(db_);
-      db_ = nullptr;
-    }
+  db_ = sqlite_recovery::Open("FriendsDB", path);
+  if (!db_) {
     return false;
   }
 
-  // WAL keeps a reader (the UI drawing the friends list) from blocking the
-  // writer (presence updates arriving on a worker).
-  Exec("PRAGMA journal_mode=WAL;");
   Exec("PRAGMA synchronous=NORMAL;");
 
   if (!Exec("CREATE TABLE IF NOT EXISTS friends ("
@@ -129,7 +106,7 @@ bool FriendsDB::Open(const std::filesystem::path& path) {
             "  added_utc      INTEGER NOT NULL,"
             "  PRIMARY KEY (owner_xuid, friend_xuid)"
             ");")) {
-    sqlite3_close(db_);
+    sqlite_recovery::CloseUntouched(db_);
     db_ = nullptr;
     return false;
   }
@@ -159,11 +136,18 @@ bool FriendsDB::Open(const std::filesystem::path& path) {
       "  last_seen_utc  INTEGER NOT NULL"
       ");");
 
+  for (const char* column :
+       {"rep REAL", "gamerscore INTEGER", "zone TEXT", "card_utc INTEGER"}) {
+    const std::string sql =
+        std::string("ALTER TABLE SeenPlayers ADD COLUMN ") + column + ";";
+    sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, nullptr);
+  }
+
   Exec(
       "CREATE INDEX IF NOT EXISTS idx_seen_players_last_seen"
       " ON SeenPlayers(last_seen_utc DESC);");
 
-  XELOGI("FriendsDB: opened {}", utf8_path);
+  XELOGI("FriendsDB: opened {}", xe::path_to_utf8(path));
   return true;
 }
 
@@ -320,6 +304,126 @@ std::vector<SeenPlayerRecord> FriendsDB::GetSeenPlayers(size_t limit) const {
   }
 
   return records;
+}
+
+std::string FriendsDB::GetKnownGamertag(uint64_t owner_xuid,
+                                        uint64_t xuid) const {
+  std::lock_guard lock(mutex_);
+  if (!db_) {
+    return {};
+  }
+
+  Stmt stmt(db_,
+            "SELECT COALESCE("
+            "  NULLIF((SELECT gamertag FROM SeenPlayers WHERE xuid = ?2), ''),"
+            "  (SELECT gamertag FROM friends"
+            "    WHERE owner_xuid = ?1 AND friend_xuid = ?2));");
+  if (!stmt) {
+    return {};
+  }
+
+  sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(owner_xuid));
+  sqlite3_bind_int64(stmt.get(), 2, static_cast<sqlite3_int64>(xuid));
+
+  if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+    return {};
+  }
+  return ColumnText(stmt.get(), 0);
+}
+
+bool FriendsDB::SetPlayerCard(uint64_t xuid, const PlayerCardRecord& card) {
+  std::lock_guard lock(mutex_);
+  if (!db_ || !xuid) {
+    return false;
+  }
+
+  Stmt stmt(db_,
+            "INSERT INTO SeenPlayers"
+            " (xuid, gamertag, rep, gamerscore, zone, gamerpic, card_utc,"
+            "  last_seen_utc)"
+            " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)"
+            " ON CONFLICT(xuid) DO UPDATE SET"
+            "   gamertag = COALESCE(NULLIF(excluded.gamertag, ''),"
+            "                       SeenPlayers.gamertag),"
+            "   rep = excluded.rep,"
+            "   gamerscore = excluded.gamerscore,"
+            "   zone = excluded.zone,"
+            "   gamerpic = COALESCE(excluded.gamerpic, SeenPlayers.gamerpic),"
+            "   card_utc = excluded.card_utc;");
+  if (!stmt) {
+    return false;
+  }
+
+  sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(xuid));
+  sqlite3_bind_text(stmt.get(), 2, card.gamertag.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_double(stmt.get(), 3, card.rep);
+  sqlite3_bind_int64(stmt.get(), 4, card.gamerscore);
+  sqlite3_bind_text(stmt.get(), 5, card.zone.c_str(), -1, SQLITE_TRANSIENT);
+  if (card.gamerpic.empty()) {
+    sqlite3_bind_null(stmt.get(), 6);
+  } else {
+    sqlite3_bind_blob(stmt.get(), 6, card.gamerpic.data(),
+                      static_cast<int>(card.gamerpic.size()), SQLITE_TRANSIENT);
+  }
+  sqlite3_bind_int64(stmt.get(), 7, NowUtc());
+
+  return sqlite3_step(stmt.get()) == SQLITE_DONE;
+}
+
+std::optional<PlayerCardRecord> FriendsDB::GetPlayerCard(uint64_t xuid) const {
+  std::lock_guard lock(mutex_);
+  if (!db_) {
+    return std::nullopt;
+  }
+
+  Stmt stmt(db_,
+            "SELECT gamertag, rep, gamerscore, zone, gamerpic FROM SeenPlayers"
+            " WHERE xuid = ?;");
+  if (!stmt) {
+    return std::nullopt;
+  }
+
+  sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(xuid));
+
+  if (sqlite3_step(stmt.get()) != SQLITE_ROW) {
+    return std::nullopt;
+  }
+
+  PlayerCardRecord card;
+  card.gamertag = ColumnText(stmt.get(), 0);
+  card.rep = static_cast<float>(sqlite3_column_double(stmt.get(), 1));
+  card.gamerscore = static_cast<uint32_t>(sqlite3_column_int64(stmt.get(), 2));
+  card.zone = ColumnText(stmt.get(), 3);
+  card.gamerpic = ColumnBlob(stmt.get(), 4);
+  return card;
+}
+
+std::vector<uint64_t> FriendsDB::GetFriendsWithOldCards(
+    uint64_t owner_xuid, int64_t max_age_seconds) const {
+  std::vector<uint64_t> xuids;
+
+  std::lock_guard lock(mutex_);
+  if (!db_) {
+    return xuids;
+  }
+
+  Stmt stmt(db_,
+            "SELECT f.friend_xuid FROM friends f"
+            " LEFT JOIN SeenPlayers s ON s.xuid = f.friend_xuid"
+            " WHERE f.owner_xuid = ?1 AND COALESCE(s.card_utc, 0) < ?2"
+            " ORDER BY COALESCE(s.card_utc, 0), f.added_utc;");
+  if (!stmt) {
+    return xuids;
+  }
+
+  sqlite3_bind_int64(stmt.get(), 1, static_cast<sqlite3_int64>(owner_xuid));
+  sqlite3_bind_int64(stmt.get(), 2, NowUtc() - max_age_seconds);
+
+  while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+    xuids.push_back(static_cast<uint64_t>(sqlite3_column_int64(stmt.get(), 0)));
+  }
+
+  return xuids;
 }
 
 bool FriendsDB::AddFriend(uint64_t owner_xuid, uint64_t friend_xuid) {
@@ -568,6 +672,8 @@ uint32_t FriendsDB::ImportXUIDs(uint64_t owner_xuid,
       // Only counts rows the INSERT actually created - an XUID already in the
       // table is ignored, which is the "only those not in the sqlite" part.
       imported += static_cast<uint32_t>(sqlite3_changes(db_));
+    } else {
+      sqlite_recovery::LogError("FriendsDB", db_, "importing a friend");
     }
   }
 
@@ -585,7 +691,10 @@ uint32_t FriendsDB::ImportXUIDs(uint64_t owner_xuid,
     }
   }
 
-  Exec("COMMIT;");
+  sqlite3_reset(stmt.get());
+  if (!sqlite_recovery::Commit("FriendsDB", db_)) {
+    return 0;
+  }
 
   return imported;
 }

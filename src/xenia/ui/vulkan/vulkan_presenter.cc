@@ -31,7 +31,7 @@
 // Note: If the priorities in the description are changed, update the actual
 // present mode selection logic.
 DEFINE_bool(
-    vulkan_allow_present_mode_immediate, true,
+    vulkan_allow_present_mode_immediate, false,
     "When available, allow the immediate presentation mode (1st priority), "
     "offering the lowest latency with the possibility of tearing in certain "
     "cases, and, depending on the configuration, variable refresh rate.",
@@ -53,6 +53,7 @@ DEFINE_bool(
     "Wait for presentation queue idle before each frame to prevent semaphore "
     "reuse. May fix rendering issues but causes significant performance loss.",
     "Vulkan");
+UPDATE_from_bool(vulkan_allow_present_mode_immediate, 2026, 12, 30, 14, true);
 
 namespace xe {
 namespace ui {

@@ -19,6 +19,7 @@
 
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
+#include "xenia/kernel/util/sqlite_recovery.h"
 
 namespace xe {
 namespace kernel {
@@ -35,17 +36,13 @@ int64_t NowUtc() {
 // finalized, and every early return below would otherwise need to remember.
 class Stmt {
  public:
-  Stmt(sqlite3* db, const char* sql) {
+  Stmt(sqlite3* db, const char* sql) : db_(db) {
     if (sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr) != SQLITE_OK) {
-      XELOGE("PlayedDB: prepare failed: {} ({})", sqlite3_errmsg(db), sql);
+      sqlite_recovery::LogError("PlayedDB", db, sql);
       stmt_ = nullptr;
     }
   }
-  ~Stmt() {
-    if (stmt_) {
-      sqlite3_finalize(stmt_);
-    }
-  }
+  ~Stmt() { sqlite_recovery::Finalize("PlayedDB", db_, stmt_); }
 
   Stmt(const Stmt&) = delete;
   Stmt& operator=(const Stmt&) = delete;
@@ -54,6 +51,7 @@ class Stmt {
   operator bool() const { return stmt_ != nullptr; }
 
  private:
+  sqlite3* db_ = nullptr;
   sqlite3_stmt* stmt_ = nullptr;
 };
 
@@ -127,18 +125,9 @@ PlayedDB::~PlayedDB() {
 
 bool PlayedDB::ApplySchema() {
   const auto exec = [&](const char* sql) {
-    char* error = nullptr;
-    if (sqlite3_exec(db_, sql, nullptr, nullptr, &error) != SQLITE_OK) {
-      XELOGE("PlayedDB: {}", error ? error : "unknown error");
-      sqlite3_free(error);
-      return false;
-    }
-    return true;
+    return sqlite_recovery::Exec("PlayedDB", db_, sql);
   };
 
-  // WAL keeps a reader (a list being drawn) from blocking the writer (a
-  // launch being recorded).
-  exec("PRAGMA journal_mode=WAL;");
   exec("PRAGMA synchronous=NORMAL;");
   exec("PRAGMA foreign_keys=ON;");
 
@@ -204,25 +193,13 @@ bool PlayedDB::Open(const std::filesystem::path& path) {
     return true;
   }
 
-  std::error_code ec;
-  std::filesystem::create_directories(path.parent_path(), ec);
-
-  // sqlite takes a UTF-8 path on every platform; std::filesystem on Windows
-  // hands back UTF-16, so convert rather than passing native characters.
-  const std::string utf8_path = xe::path_to_utf8(path);
-
-  if (sqlite3_open(utf8_path.c_str(), &db_) != SQLITE_OK) {
-    XELOGE("PlayedDB: could not open {}: {}", utf8_path,
-           db_ ? sqlite3_errmsg(db_) : "out of memory");
-    if (db_) {
-      sqlite3_close(db_);
-      db_ = nullptr;
-    }
+  db_ = sqlite_recovery::Open("PlayedDB", path);
+  if (!db_) {
     return false;
   }
 
   if (!ApplySchema()) {
-    sqlite3_close(db_);
+    sqlite_recovery::CloseUntouched(db_);
     db_ = nullptr;
     return false;
   }
@@ -272,7 +249,6 @@ int64_t PlayedDB::BeginSession(const PlayedTitle& title) {
     sqlite3_bind_int64(stmt.get(), 7, now);
     sqlite3_bind_int64(stmt.get(), 8, title.category);
     if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
-      XELOGE("PlayedDB: could not record launch: {}", sqlite3_errmsg(db_));
       return 0;
     }
   }
@@ -336,7 +312,9 @@ bool PlayedDB::SetMounts(int64_t row, const std::vector<PlayedMount>& mounts) {
   if (!db_ || !row) {
     return false;
   }
-  sqlite3_exec(db_, "BEGIN;", nullptr, nullptr, nullptr);
+  if (!sqlite_recovery::Exec("PlayedDB", db_, "BEGIN;")) {
+    return false;
+  }
   {
     Stmt clear(db_, "DELETE FROM mounts WHERE title_rowid = ?1;");
     if (clear) {
@@ -356,8 +334,7 @@ bool PlayedDB::SetMounts(int64_t row, const std::vector<PlayedMount>& mounts) {
     sqlite3_bind_text(stmt.get(), 3, mount.path.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt.get());
   }
-  sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
-  return true;
+  return sqlite_recovery::Commit("PlayedDB", db_);
 }
 
 std::vector<PlayedMount> PlayedDB::GetMounts(int64_t row) const {

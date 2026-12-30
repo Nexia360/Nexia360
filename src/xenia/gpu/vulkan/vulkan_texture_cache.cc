@@ -19,6 +19,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/stall_meter.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/texture_util.h"
@@ -1088,6 +1089,7 @@ uint32_t VulkanTextureCache::GetMaxHostTextureDepthOrArraySize(
 
 std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(
     TextureKey key) {
+  stall_meter::Timer timer(stall_meter::kTextureCreate);
   VkFormat formats[] = {VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
   const HostFormatPair& host_format = GetHostFormatPair(key);
   if (host_format.format_signed.format == VK_FORMAT_UNDEFINED) {
@@ -1924,6 +1926,7 @@ VulkanTextureCache::VulkanTexture::VulkanTexture(
 }
 
 VulkanTextureCache::VulkanTexture::~VulkanTexture() {
+  stall_meter::Timer timer(stall_meter::kTextureDestroy);
   const VulkanTextureCache& vulkan_texture_cache =
       static_cast<const VulkanTextureCache&>(texture_cache());
   const ui::vulkan::VulkanDevice* const vulkan_device =
